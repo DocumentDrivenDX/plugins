@@ -29246,10 +29246,12 @@ function describe(source) {
 }
 var meta3 = (name, value) => ({ name, class: "metadata", value });
 var location2 = (name, value) => ({ name, class: "location", value });
-function titlePages(view) {
+var headedBy = (part, words) => part.part.blocks.some((b) => b.role === "heading" && b.level === "1" && holds(foldName(blockText(b)), words));
+function titlePages(view, title) {
   const identity = isObject(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
   const named = Array.isArray(identity.title_pages) ? identity.title_pages.map(Number) : [];
-  const parts = named.length > 0 ? view.parts.filter((p) => named.includes(p.index)) : view.parts.filter((p) => p.streams.main !== "" || p.streams.furniture !== "").slice(0, 2);
+  const opening = view.parts.filter((p) => p.streams.main !== "" || p.streams.furniture !== "").slice(0, 2);
+  const parts = named.length > 0 ? view.parts.filter((p) => named.includes(p.index)) : view.parts.filter((p) => opening.includes(p) || headedBy(p, foldName(title)));
   const raw = parts.map((p) => `${p.streams.furniture}
 ${p.streams.main}`).join(`
 `);
@@ -29270,7 +29272,7 @@ function imprintYears(text) {
 }
 function againstCopy(record, view) {
   const identity = isObject(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
-  const pages = titlePages(view);
+  const pages = titlePages(view, record.title ?? "");
   const statuses = new Map;
   const evidence = [
     location2("source_text", view.loaded.manifest.path),
@@ -47692,7 +47694,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.20",
+  version: "0.0.21",
   description: "Create academically rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",

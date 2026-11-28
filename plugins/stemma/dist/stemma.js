@@ -29181,10 +29181,12 @@ function describe(source) {
 }
 var meta3 = (name, value) => ({ name, class: "metadata", value });
 var location2 = (name, value) => ({ name, class: "location", value });
-function titlePages(view) {
+var headedBy = (part, words) => part.part.blocks.some((b) => b.role === "heading" && b.level === "1" && holds(foldName(blockText(b)), words));
+function titlePages(view, title) {
   const identity = isObject(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
   const named = Array.isArray(identity.title_pages) ? identity.title_pages.map(Number) : [];
-  const parts = named.length > 0 ? view.parts.filter((p) => named.includes(p.index)) : view.parts.filter((p) => p.streams.main !== "" || p.streams.furniture !== "").slice(0, 2);
+  const opening = view.parts.filter((p) => p.streams.main !== "" || p.streams.furniture !== "").slice(0, 2);
+  const parts = named.length > 0 ? view.parts.filter((p) => named.includes(p.index)) : view.parts.filter((p) => opening.includes(p) || headedBy(p, foldName(title)));
   const raw = parts.map((p) => `${p.streams.furniture}
 ${p.streams.main}`).join(`
 `);
@@ -29205,7 +29207,7 @@ function imprintYears(text) {
 }
 function againstCopy(record, view) {
   const identity = isObject(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
-  const pages = titlePages(view);
+  const pages = titlePages(view, record.title ?? "");
   const statuses = new Map;
   const evidence = [
     location2("source_text", view.loaded.manifest.path),
@@ -32498,7 +32500,7 @@ var find = (node, name) => [...elements(node)].filter((e) => localName(e.name) =
 // packages/extract/src/model.ts
 class Unconvertible extends Error {
 }
-var CONVERTER_VERSION = "1";
+var CONVERTER_VERSION = "2";
 var converterTool = { name: "stemma-convert", version: CONVERTER_VERSION };
 var block = (role, content, more = {}) => ({ role, content, ...more });
 var textBlock = (role, text, more = {}) => block(role, encodeText(text), more);
@@ -32759,13 +32761,32 @@ var tokensOf = (value) => (value ?? "").split(/\s+/).filter(Boolean);
 var has = (e, attr, ...values) => tokensOf(e.attrs[attr]).some((t) => values.includes(t));
 var isBoilerplate = (e) => /^pg-(header|footer|machine-header)$/.test(e.attrs.id ?? "") || has(e, "class", "pg-boilerplate", "pgheader", "pgfooter");
 var isPageMarker = (e) => has(e, "epub:type", "pagebreak") || e.attrs.role === "doc-pagebreak" || has(e, "class", "pagenum", "pageno", "page-number");
-var isNoteBody = (e) => has(e, "epub:type", "footnote", "endnote", "rearnote") || e.attrs.role === "doc-footnote" || has(e, "class", "footnote", "footnote-item");
-var isNoteRef = (e) => e.name === "a" && (has(e, "epub:type", "noteref") || e.attrs.role === "doc-noteref" || has(e, "class", "footnote-ref", "fnanchor", "noteref"));
+var isFootnoteLink = (e) => e.name === "a" && has(e, "class", "footnote") && (e.attrs.href ?? "").startsWith("#");
+var isDocBookNoteRef = (e) => isFootnoteLink(e) && [...elements(e)].some((c) => c.name === "sup" && has(c, "class", "footnote"));
+var isNoteBody = (e) => !isFootnoteLink(e) && (has(e, "epub:type", "footnote", "endnote", "rearnote") || e.attrs.role === "doc-footnote" || e.attrs.role === "doc-endnote" || has(e, "class", "footnote", "footnote-item"));
+var isKramdownNoteRef = (e) => e.name === "sup" && e.attrs.role === "doc-noteref" && find(e, "a").length > 0;
+var isNoteRef = (e) => isDocBookNoteRef(e) || isKramdownNoteRef(e) || e.name === "a" && (has(e, "epub:type", "noteref") || e.attrs.role === "doc-noteref" || has(e, "class", "footnote-ref", "fnanchor", "noteref"));
 var markerLabel = (e) => {
   const stated = e.attrs.title ?? e.attrs["aria-label"] ?? textOf2(e);
   return stated.replace(/[[\]{}()]/g, " ").replace(/\b(?:pg|page|p)\b\.?/gi, " ").trim();
 };
 var squeeze = (text) => text.replace(/[ \t\n\r\f]+/g, " ");
+var marker = (e) => {
+  const text = squeeze(textOf2(e)).trim();
+  return { text, label: text.replace(/^\[|\]$/g, "") };
+};
+function markedPlaces(document) {
+  const places = new Map;
+  for (const e of elements(document)) {
+    if (!isNoteRef(e))
+      continue;
+    const href = (e.name === "a" ? e : find(e, "a")[0])?.attrs.href ?? "";
+    const { label } = marker(e);
+    if (href.startsWith("#") && label && !places.has(href.slice(1)))
+      places.set(href.slice(1), label);
+  }
+  return places;
+}
 function phrase(node, onPage, figures) {
   let out = "";
   for (const child of node.children) {
@@ -32781,8 +32802,7 @@ function phrase(node, onPage, figures) {
     else if (isPageMarker(child))
       onPage(markerLabel(child));
     else if (isNoteRef(child)) {
-      const text = squeeze(textOf2(child)).trim();
-      const label = text.replace(/^\[|\]$/g, "");
+      const { text, label } = marker(child);
       out += inline("fnref", { label }, encodeText(text));
     } else
       out += phrase(child, onPage, figures);
@@ -32799,6 +32819,7 @@ var tidy2 = (content) => content.split(`
 function walkHtml(document, builder) {
   let loose = [];
   let figures = [];
+  const marked = markedPlaces(document);
   const pending = [];
   const onPage = (label) => {
     if (label)
@@ -32844,7 +32865,7 @@ function walkHtml(document, builder) {
       } else if (isNoteBody(child)) {
         flush(role);
         const text = tidy2(phrase(child, onPage, figures));
-        const first = /^\[?([0-9]{1,4}|[*\u2020\u2021\u00A7])\]?[.:)]?\s/.exec(text)?.[1] ?? find(child, "a").map((a) => squeeze(textOf2(a)).trim().replace(/^\[|\]$/g, "")).find(Boolean);
+        const first = /^\[?([0-9]{1,4}|[*\u2020\u2021\u00A7])\]?[.:)]?\s/.exec(text)?.[1] ?? marked.get(child.attrs.id ?? "") ?? find(child, "a").map((a) => squeeze(textOf2(a)).trim().replace(/^\[|\]$/g, "")).find(Boolean);
         emit(block("footnote", text, { ...first ? { label: first } : {}, basis: "markup" }));
       } else if (/^h[1-6]$/.test(child.name)) {
         flush(role);
@@ -34211,7 +34232,7 @@ import { resolve as resolve3 } from "path";
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.20",
+  version: "0.0.21",
   description: "Create academically rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
