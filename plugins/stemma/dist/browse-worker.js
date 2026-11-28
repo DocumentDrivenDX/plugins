@@ -30469,9 +30469,16 @@ function citeKeyResults(corpus) {
     return result({ ...common, outcome: "fail", reason: "key_unknown" });
   });
 }
+var LEFT_AS_TEXT = 'Do not remove these yet: takeover left text unlinked that names the first author and year (see "left as text"). If that text cites the work, cite it there.';
 function uncitedResults(corpus) {
   const written = hasManuscript(corpus);
   const named = new Set(cited(corpus).uses.flatMap((u) => u.matches.length === 1 ? [idOf(u.matches[0])] : []));
+  const leftAsText = new Map;
+  for (const file of active(corpus, "intake_item").filter((f) => f.data.category === "year_parenthesis" && Array.isArray(f.data.candidates))) {
+    for (const source of file.data.candidates) {
+      leftAsText.set(source, [...leftAsText.get(source) ?? [], String(file.data.document_position)]);
+    }
+  }
   return listedSources(corpus).map((source) => {
     const id = idOf(source);
     const key = source.data.citation_key;
@@ -30490,7 +30497,15 @@ function uncitedResults(corpus) {
     const cannot = named.has(id) ? undefined : written ? manuscriptOf(corpus).problems.length > 0 ? "manuscript_unreadable" : undefined : unreadableIn(corpus, "citations") ? "citation_unreadable" : active(corpus, "citation").length === 0 ? "no_manuscript" : undefined;
     if (cannot)
       return result({ ...common, outcome: "unverifiable", reason: cannot });
-    return named.has(id) ? result({ ...common, outcome: "pass" }) : result({ ...common, outcome: "fail", reason: "not_cited" });
+    if (named.has(id))
+      return result({ ...common, outcome: "pass" });
+    const found = result({ ...common, outcome: "fail", reason: "not_cited" });
+    const places = leftAsText.get(id);
+    if (places) {
+      found.suggestions = [LEFT_AS_TEXT];
+      found.evidence.push({ name: "left_as_text", class: "location", value: `${places.slice(0, 3).join("; ")}${places.length > 3 ? `; and ${places.length - 3} more` : ""}` });
+    }
+    return found;
   });
 }
 // packages/core/src/capture.ts
@@ -47694,8 +47709,8 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.21",
-  description: "Create academically rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
+  version: "0.0.22",
+  description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
     url: "https://github.com/DocumentDrivenDX"

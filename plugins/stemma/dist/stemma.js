@@ -30052,6 +30052,11 @@ var text2 = (file, name) => {
   const found = file.data[name];
   return typeof found === "string" ? found : undefined;
 };
+var placed = (file) => {
+  const position = text2(file, "document_position");
+  const found = text2(file, "as_found");
+  return { id: idOf(file), ...position !== undefined ? { position } : {}, ...found !== undefined ? { as_found: found } : {} };
+};
 var order = (item) => Number(/paragraph (\d+)/.exec(item.position ?? "")?.[1] ?? 0);
 function openTakeover(corpus, batch) {
   const chosen = new Set(active(corpus, "round_choice").map((c) => c.data.item));
@@ -30059,23 +30064,26 @@ function openTakeover(corpus, batch) {
   const mine = batch === undefined ? open : open.filter((f) => f.data.import === batch);
   const groups = new Map;
   const unlinked = {};
+  const mayCite = [];
   for (const file of mine) {
     const category = String(file.data.category);
     const reason = String(file.data.reason);
     if (category === "year_parenthesis") {
       unlinked[reason] = (unlinked[reason] ?? 0) + 1;
+      if (Array.isArray(file.data.candidates) || reason === "kept_year")
+        mayCite.push(placed(file));
       continue;
     }
     const key = `${category}\x00${reason}`;
     const group = groups.get(key) ?? { category, reason, count: 0, ...takeoverSaid(reason), items: [] };
     groups.set(key, group);
-    const position = text2(file, "document_position");
-    const found = text2(file, "as_found");
-    group.items.push({ id: idOf(file), ...position !== undefined ? { position } : {}, ...found !== undefined ? { as_found: found } : {} });
+    group.items.push(placed(file));
     group.count++;
   }
+  const inOrder = (a, b) => order(a) - order(b) || compareCodePoints(a.id, b.id);
   for (const group of groups.values())
-    group.items.sort((a, b) => order(a) - order(b) || compareCodePoints(a.id, b.id));
+    group.items.sort(inOrder);
+  mayCite.sort(inOrder);
   const same = new Map;
   for (const file of open) {
     const found = text2(file, "as_found");
@@ -30086,7 +30094,8 @@ function openTakeover(corpus, batch) {
   return {
     groups: [...groups.values()].sort((a, b) => compareCodePoints(a.category, b.category) || compareCodePoints(a.reason, b.reason)),
     repeats: [...same].filter(([, ids]) => ids.length > 1).map(([as_found, ids]) => ({ as_found, items: ids.sort(compareCodePoints) })).sort((a, b) => compareCodePoints(a.as_found, b.as_found)),
-    left_unlinked: { count: Object.values(unlinked).reduce((a, b) => a + b, 0), by_reason: unlinked }
+    left_unlinked: { count: Object.values(unlinked).reduce((a, b) => a + b, 0), by_reason: unlinked },
+    may_cite: mayCite
   };
 }
 
@@ -30760,9 +30769,16 @@ function citeKeyResults(corpus) {
     return result({ ...common, outcome: "fail", reason: "key_unknown" });
   });
 }
+var LEFT_AS_TEXT = 'Do not remove these yet: takeover left text unlinked that names the first author and year (see "left as text"). If that text cites the work, cite it there.';
 function uncitedResults(corpus) {
   const written = hasManuscript(corpus);
   const named = new Set(cited(corpus).uses.flatMap((u) => u.matches.length === 1 ? [idOf(u.matches[0])] : []));
+  const leftAsText = new Map;
+  for (const file of active(corpus, "intake_item").filter((f) => f.data.category === "year_parenthesis" && Array.isArray(f.data.candidates))) {
+    for (const source of file.data.candidates) {
+      leftAsText.set(source, [...leftAsText.get(source) ?? [], String(file.data.document_position)]);
+    }
+  }
   return listedSources(corpus).map((source) => {
     const id = idOf(source);
     const key = source.data.citation_key;
@@ -30781,7 +30797,15 @@ function uncitedResults(corpus) {
     const cannot = named.has(id) ? undefined : written ? manuscriptOf(corpus).problems.length > 0 ? "manuscript_unreadable" : undefined : unreadableIn(corpus, "citations") ? "citation_unreadable" : active(corpus, "citation").length === 0 ? "no_manuscript" : undefined;
     if (cannot)
       return result({ ...common, outcome: "unverifiable", reason: cannot });
-    return named.has(id) ? result({ ...common, outcome: "pass" }) : result({ ...common, outcome: "fail", reason: "not_cited" });
+    if (named.has(id))
+      return result({ ...common, outcome: "pass" });
+    const found = result({ ...common, outcome: "fail", reason: "not_cited" });
+    const places = leftAsText.get(id);
+    if (places) {
+      found.suggestions = [LEFT_AS_TEXT];
+      found.evidence.push({ name: "left_as_text", class: "location", value: `${places.slice(0, 3).join("; ")}${places.length > 3 ? `; and ${places.length - 3} more` : ""}` });
+    }
+    return found;
   });
 }
 
@@ -30866,10 +30890,16 @@ function groupLines(group, n) {
     ...group.count > PLACES ? [`   - and ${group.count - PLACES} more`] : []
   ];
 }
-var unlinkedLine = ({ left_unlinked: left }) => left.count === 0 ? [] : [
+var unlinkedLine = ({ left_unlinked: left, may_cite: may }) => left.count === 0 ? [] : [
   "",
   `${left.count} bracketed year(s) were left as text and linked to nothing: ${Object.entries(left.by_reason).sort(([a], [b]) => compareCodePoints(a, b)).map(([r, c]) => `${r.replaceAll("_", " ")} ${c}`).join(", ")}.`,
-  "They are not findings and do not change the label. Each is listed in the project's intake items."
+  "They are not findings and do not change the label. Each is listed in the project's intake items.",
+  "A work reported as never cited may be cited in this text, so look before removing it.",
+  ...may.length === 0 ? [] : [
+    `${may.length} of them may be citations: each names a listed first author and year, or is a year kept apart from its author. Check these by hand:`,
+    ...may.slice(0, PLACES).map((i) => `   - ${printable(i.position ?? i.id)}${i.as_found === undefined ? "" : `: ${short(i.as_found)}`}`),
+    ...may.length > PLACES ? [`   - and ${may.length - PLACES} more`] : []
+  ]
 ];
 function renderOpenTakeover(open) {
   const lines = [];
@@ -30886,7 +30916,7 @@ function renderOpenTakeover(open) {
 function whereToStart(body) {
   const causes = new Map;
   for (const result of body.results.filter((r) => r.open)) {
-    const key = `${result.check}\x00${result.reason_code ?? ""}`;
+    const key = `${result.check}\x00${result.reason_code ?? ""}\x00${result.check === "bib.uncited" ? result.suggestions[0] ?? "" : ""}`;
     const cause = causes.get(key) ?? { check: result.check, reason: result.reason_code ?? result.outcome, places: 0, sources: new Set, next: result.suggestions[0] ?? "" };
     causes.set(key, cause);
     cause.places++;
@@ -30909,14 +30939,23 @@ function whereToStart(body) {
     ...takeoverLine
   ];
 }
+var noList = (titles) => [
+  "No reference list was found, so no citation is linked.",
+  ...titles ? [
+    `   A list starts at a paragraph that is only one of these, with or without a section number: ${titles.taken.join(", ")}.`,
+    ...titles.near.map((n) => `   Paragraph ${n.paragraph} reads "${short(n.as_found)}". If it heads your list, retitle it in a copy of the file and take that copy over into a new project.`)
+  ] : []
+].join(`
+`);
 function renderTakeover(body) {
   const { counts, author_date: dates, look_at: look } = body;
   const lines = [
     `Took over ${printable(body.original.name)} into ${body.chapter.path} ("${short(body.chapter.title)}"; ${body.chapter.division}).`,
     "Everything is unverified: nothing here has been checked against a source. The original was only read.",
-    "No Word file saved by a real tool has been tested, so compare the chapter with your original.",
+    "Reading Word files is still untested as a supported format, so compare the chapter with your original.",
     "",
-    body.reference_lists.length === 0 ? "No reference list was found, so no citation is linked." : body.reference_lists.map((l) => `Reference list "${printable(l.title)}" at paragraph ${l.paragraph}: ${l.entries} entries, ${l.read} read and ${l.unread} unread.`).join(`
+    body.reference_lists.length === 0 ? noList(body.list_titles) : body.reference_lists.map((l) => `Reference list "${printable(l.title)}" at paragraph ${l.paragraph}: ${l.entries} entries, ${l.read} read and ${l.unread} unread.${l.ended_before ? `
+   The list was taken to end before paragraph ${l.ended_before.paragraph} ("${short(l.ended_before.as_found)}"), which does not look like an entry. It and the text after it, up to the next heading, are in the chapter. Move any real entry among them into the list.` : ""}`).join(`
 `),
     `Bracketed years examined: ${dates.examined}: ${dates.linked} linked, ${dates.unresolved} unresolved, ${dates.unlinked} left as text.`,
     `Citations written: ${counts.citations}: ${counts.bound} linked to one list entry, ${counts.ambiguous} unresolved (key ?). A link names an entry; it verifies nothing.`,
@@ -30940,8 +30979,9 @@ function renderTakeover(body) {
 function groupResults(results) {
   const groups = new Map;
   for (const result of results) {
+    const advice = result.check === "bib.uncited" ? result.suggestions.join(" ") : "";
     const key = result.check === "bib.uncited" ? undefined : result.evidence.find((e) => e.name === "key" || e.name === "points_at");
-    const cause = [result.check, result.reason_code ?? "", key?.value ?? ""].join("\x00");
+    const cause = [result.check, result.reason_code ?? "", key?.value ?? "", advice].join("\x00");
     groups.set(cause, [...groups.get(cause) ?? [], result]);
   }
   return [...groups.values()];
@@ -34232,8 +34272,8 @@ import { resolve as resolve3 } from "path";
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.21",
-  description: "Create academically rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
+  version: "0.0.22",
+  description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
     url: "https://github.com/DocumentDrivenDX"
@@ -34343,7 +34383,7 @@ var written = (root, paths) => validateFiles(openCorpus(root), new Set(paths));
 import { statSync as statSync4 } from "fs";
 import { basename as basename2, join as join6, resolve as resolve4 } from "path";
 // packages/intake/src/text.ts
-var PROFILE = "author-date/2";
+var PROFILE = "author-date/4";
 var fold2 = (text) => text.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[\u2019\u2018\u02BC\u2032\u00B4`\uFF07]/g, "'").replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-").toLowerCase().replace(/\s+/g, " ").trim();
 var escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 var holdsWords = (text, phrase) => new RegExp(`(?<![\\p{L}\\p{N}])${escape(fold2(phrase))}(?![\\p{L}\\p{N}])`, "u").test(fold2(text));
@@ -34635,7 +34675,50 @@ var addsToEntry = (text) => {
   return yearForms(plain).length > 0 || /(?<![\p{L}])\p{Lu}\./u.test(plain);
 };
 var BRACKETED_NOTE = /\[(?!\s*(?:(?:last\s+)?accessed|retrieved)(?!\p{L}))[^[\]]*\p{L}[^[\]]*\]/iu;
-var isStart = (text) => /^(?:references|bibliography)$/i.test(text.trim());
+var LIST_TITLES = [
+  "References",
+  "Bibliography",
+  "References Cited",
+  "Works Cited",
+  "Literature Cited",
+  "Cited References",
+  "Cited Works",
+  "Reference List",
+  "List of References",
+  "Select Bibliography",
+  "Selected Bibliography"
+];
+var isStart = (text) => {
+  const title = fold2(text).replace(/^(?:\d{1,3}(?:\.\d{1,3})*\.?|[ivxl]{1,6}\.)\s+/, "").replace(/\s*:$/, "");
+  return LIST_TITLES.some((t) => fold2(t) === title);
+};
+function nearTitles(document) {
+  return document.paragraphs.flatMap((p, paragraph) => {
+    const text = p.text.trim();
+    return p.location === "body" && !isStart(text) && words2(text).length <= 6 && !/[()]/.test(text) && /(?<![\p{L}])(?:references?|bibliography|works|literature|sources)(?![\p{L}])/iu.test(text) && !/[.!?]$/.test(text) ? [{ paragraph, asFound: text }] : [];
+  });
+}
+var OPENS_WITH_NAME = /^(\p{Lu}[^,.:;()\d]{0,40}),\s+(?:\p{Lu}\.|\p{Lu}[\p{Ll}\p{M}'\u2019-]+(?:\s+\p{Lu}\.)*\s*(?:[.,]|\s(?:and|&)\s))/u;
+var OPENS_WITH_YEAR = /^\p{Lu}[^.\d()]{1,100}\.\s*\(?(?:(?:1\d{3}|20\d{2})[a-z]?(?![\p{L}\p{N}])|n\.\s?d\.)/u;
+function looksLikeEntry(entry) {
+  const line = entry.asFound.trim().replace(/\s+/g, " ");
+  if (REPEATED_AUTHOR.test(line) || continues(line) || entry.flags.includes("several_entries"))
+    return true;
+  const name = OPENS_WITH_NAME.exec(line)?.[1];
+  return name !== undefined && words2(name).length <= 4 && !SENTENCE_WORDS.has(fold2(words2(name)[0])) || OPENS_WITH_YEAR.test(line);
+}
+function endList(list) {
+  const from = list.entries.findLastIndex((e) => e.status === "read") + 1;
+  const at = list.entries.findIndex((e, i) => i >= from && !looksLikeEntry(e) && (from > 0 || yearForms(e.asFound).length === 0));
+  if (at < 0)
+    return;
+  const rest = list.entries.splice(at);
+  const first = rest[0];
+  list.end = first.paragraph;
+  list.endedBefore = { paragraph: first.paragraph, asFound: first.asFound };
+  list.subheadings = list.subheadings.filter((i) => i < list.end);
+  list.after = rest.filter((e) => !/\([^()]*\d{4}[^()]*\)/.test(e.asFound));
+}
 function readReferenceLists(document) {
   const { paragraphs } = document;
   const lists = [];
@@ -34657,7 +34740,8 @@ function readReferenceLists(document) {
         title: paragraph.text.trim(),
         serves: { from: 0, to: paragraphs.length },
         entries: [],
-        subheadings: []
+        subheadings: [],
+        after: []
       };
       lists.push(list);
       open = { list, level: paragraph.headingLevel };
@@ -34699,14 +34783,17 @@ function readReferenceLists(document) {
     }
     open.list.entries.push({ ...reading, paragraph: index, asFound: paragraph.text, flags, couldBe });
   }
-  if (lists.length > 1) {
+  for (const list of lists)
+    endList(list);
+  const kept = lists.some((l) => l.entries.length > 0) ? lists.filter((l) => l.entries.length > 0) : lists;
+  if (kept.length > 1) {
     let from = 0;
-    for (const list of lists) {
+    for (const list of kept) {
       list.serves = { from, to: list.start };
       from = list.end;
     }
   }
-  return lists;
+  return kept;
 }
 // packages/intake/src/match.ts
 var UNLINKED_REASONS = ["in_table", "year_range", "no_author_form", "mixed_parts", "unrecognized_form"];
@@ -34965,7 +35052,7 @@ function link(cited, narrative, item, own, lists) {
   const named = (e) => matches(e, cited, year, suffix) || narrative && matchesByGiven(e, cited, year, suffix);
   const families = narrative ? (own?.entries.filter((e) => matchesByGiven(e, cited, year, suffix)) ?? []).map((e) => byFamily(cited, e)) : [];
   const fits = own?.entries.filter((e) => named(e) || families.some((f) => matches(e, f, year, suffix))) ?? [];
-  const could = own?.entries.filter((e) => !fits.includes(e) && [cited, ...families].some((f) => couldFit(e, f, year, suffix))) ?? [];
+  const could = [...own?.entries ?? [], ...own?.after ?? []].filter((e) => !fits.includes(e) && [cited, ...families].some((f) => couldFit(e, f, year, suffix)));
   const candidates = [
     ...fits.map((e) => ({ ...reference(own, e), why: "matches" })),
     ...could.map((e) => ({ ...reference(own, e), why: "could_fit" })),
@@ -34976,7 +35063,47 @@ function link(cited, narrative, item, own, lists) {
   const reason = !own ? "no_list" : fits.length > 1 ? "several_entries" : could.length > 0 ? "unread_entry" : "no_entry";
   return { state: "unresolved", reason, candidates };
 }
-function readBracket(text, pair, location, known) {
+var QUOTATION_MARK = /["\u201C\u201D\u00AB\u00BB\u201E]/u;
+var firstName = (cited) => cited.names?.[0] ?? cited.whole;
+function mixed(raw, parts, narrative, own, known) {
+  const cited = [];
+  const kept = [];
+  let anchored = false;
+  let running;
+  for (const [n, part] of parts.entries()) {
+    const typed = raw[n].trim();
+    if (typed === "")
+      continue;
+    const before = running;
+    running = undefined;
+    if (part.read === "citation") {
+      running = { part: n, cited: part.cited, ...part.prefix ? { prefix: part.prefix } : {}, narrative: false, items: part.items };
+      cited.push(running);
+      anchored ||= anyKnown(part.cited, known) || part.items.some((item) => [...own?.entries ?? []].some((e) => e.status === "unread" && couldFit(e, part.cited, item.year, item.suffix)));
+    } else if (part.read === "years_only" && n === 0 && narrative) {
+      running = { part: n, cited: narrative, narrative: true, items: part.items };
+      cited.push(running);
+      anchored = true;
+    } else if (part.read === "years_only") {
+      const previous = cited.at(-1);
+      if (!previous)
+        return;
+      if (before && part.items.every((item) => link(before.cited, before.narrative, item, own, []).state === "linked")) {
+        running = { part: n, cited: before.cited, narrative: before.narrative, items: part.items };
+        cited.push(running);
+      } else {
+        running = before;
+        kept.push({ part: n, text: typed, year: true, yearsOf: firstName(previous.cited) });
+      }
+    } else {
+      if (QUOTATION_MARK.test(typed))
+        return;
+      kept.push({ part: n, text: typed, year: yearForms(typed).length > 0 });
+    }
+  }
+  return anchored ? { cited, kept } : undefined;
+}
+function readBracket(text, pair, location, own, known) {
   const raw = splitParts(pair.nested ? pair.own : text.slice(pair.start + 1, pair.end - 1));
   const parts = raw.map((part) => readPart(part, known));
   const yearsOnly = parts.every((p) => p.read === "years_only");
@@ -34998,12 +35125,19 @@ function readBracket(text, pair, location, known) {
       return unlinked("unrecognized_form");
     if (!readable)
       return unlinked("no_author_form");
-    return { cited: parts.map((p) => ({ cited: narrative, narrative: true, items: p.items })) };
+    return { cited: parts.map((p, part) => ({ part, cited: narrative, narrative: true, items: p.items })), kept: [] };
   }
   if (!pair.nested && parts.every((p) => p.read === "citation")) {
     return {
-      cited: parts.map((p) => ({ cited: p.cited, ...p.prefix ? { prefix: p.prefix } : {}, narrative: false, items: p.items }))
+      cited: parts.map((p, part) => ({ part, cited: p.cited, ...p.prefix ? { prefix: p.prefix } : {}, narrative: false, items: p.items })),
+      kept: []
     };
+  }
+  if (!pair.nested) {
+    const opening = parts[0]?.read === "years_only" ? namesBefore(before, known) : undefined;
+    const found = mixed(raw, parts, opening && (opening.etAl || anyKnown(opening, known)) ? opening : undefined, own, known);
+    if (found)
+      return found;
   }
   return unlinked(!pair.nested && parts.some((p) => p.read === "citation") ? "mixed_parts" : "unrecognized_form");
 }
@@ -35051,20 +35185,25 @@ function matchAuthorDate(documents) {
       for (const pair of found.pairs) {
         examined++;
         const place = { file: document.file, paragraph: index, start: pair.start, end: pair.end, location, text: text.slice(pair.start, pair.end) };
-        const reading = readBracket(text, pair, location, known);
+        const reading = readBracket(text, pair, location, serving, known);
         if ("reason" in reading) {
           brackets.push({ ...place, state: "unlinked", ...reading });
           continue;
         }
-        const items = reading.cited.flatMap((part, n) => part.items.map((item) => ({
+        const items = reading.cited.flatMap((part) => part.items.map((item) => ({
           ...part.cited,
           ...item,
-          part: n,
+          part: part.part,
           narrative: part.narrative,
           ...part.prefix ? { prefix: part.prefix } : {},
           ...link(part.cited, part.narrative, item, serving, lists)
         })));
-        brackets.push({ ...place, state: items.every((i) => i.state === "linked") ? "linked" : "unresolved", items });
+        brackets.push({
+          ...place,
+          state: items.every((i) => i.state === "linked") ? "linked" : "unresolved",
+          items,
+          ...reading.kept.length > 0 ? { kept: reading.kept } : {}
+        });
       }
     }
   }
@@ -35086,6 +35225,10 @@ function matchAuthorDate(documents) {
         linked: count(items, (i) => i.state === "linked"),
         unresolved: count(items, (i) => i.state === "unresolved"),
         unresolvedByReason: Object.fromEntries(UNRESOLVED_REASONS.map((r) => [r, count(items, (i) => i.state === "unresolved" && i.reason === r)]))
+      },
+      kept: {
+        brackets: count(brackets, (b) => b.state !== "unlinked" && b.kept !== undefined),
+        partsWithYear: brackets.flatMap((b) => b.state === "unlinked" ? [] : b.kept ?? []).filter((k) => k.year).length
       }
     }
   };
@@ -36726,11 +36869,24 @@ function planTakeover(request) {
   };
   const marked = new Map;
   const citations = [];
+  const named = result.lists.flatMap((l) => l.entries.flatMap((e) => e.status === "read" ? [{ e, source: byParagraph.get(e.paragraph) }] : []));
+  const unread = result.lists.flatMap((l) => l.entries.flatMap((e) => e.status === "unread" ? [{ e, source: byParagraph.get(e.paragraph) }] : []));
+  const leftAsText = (reason, text, position, name) => {
+    const years = new Set(yearForms(text).map((y) => `${y.year}${y.suffix}`));
+    const candidates = [
+      ...named.filter(({ e }) => years.has(`${e.year}${e.suffix}`) && (name === undefined ? holdsWords(text, e.authors[0]) : holdsWords(e.authors[0], name) || holdsWords(name, e.authors[0]))),
+      ...name === undefined ? [] : unread.filter(({ e }) => holdsWords(e.couldBe, name) && yearForms(e.couldBe).some((y) => years.has(`${y.year}${y.suffix}`)))
+    ].map((n) => n.source);
+    records.push(item("year_parenthesis", reason, { as_found: text, document_position: position, ...candidates.length > 0 ? { candidates } : {} }));
+  };
   for (const bracket of result.brackets) {
     const position = at(bracket.paragraph, bracket.start, bracket.end);
     if (bracket.state === "unlinked") {
-      records.push(item("year_parenthesis", bracket.reason, { as_found: bracket.text, document_position: position }));
+      leftAsText(bracket.reason, bracket.text, position);
       continue;
+    }
+    for (const part of (bracket.kept ?? []).filter((k) => k.year)) {
+      leftAsText(part.yearsOf === undefined ? "kept_in_citation" : "kept_year", part.text, position, part.yearsOf);
     }
     const typed = asFound(paragraphs[bracket.paragraph].text, bracket);
     const items = bracket.items.map((cited, n) => {
@@ -36746,12 +36902,23 @@ function planTakeover(request) {
         ...cited.state === "unresolved" ? { unresolved: { reason: cited.reason, candidates: [...new Set(cited.candidates.flatMap((c) => byParagraph.get(c.paragraph) ?? []))] } } : {}
       });
       const prefixed = cited.prefix !== undefined && bracket.items[n - 1]?.part !== cited.part;
+      const gap = (from, to) => {
+        const between = (bracket.kept ?? []).filter((k) => k.part > from && k.part < to);
+        const split = to === Infinity ? between.length : between.findLastIndex((k) => k.yearsOf !== undefined) + 1;
+        return { earlier: between.slice(0, split), later: between.slice(split) };
+      };
+      const previous = bracket.items[n - 1]?.part;
+      const next = bracket.items[n + 1]?.part;
+      const before = previous === cited.part ? [] : gap(previous ?? -1, cited.part).later.map((k) => `${k.text};`);
+      const after = next === cited.part ? [] : gap(cited.part, next ?? Infinity).earlier.map((k) => `; ${k.text}`);
+      const prefix = [...before, ...prefixed ? [cited.prefix] : []].join(" ");
+      const suffix = `${cited.marker ?? ""}${after.join("")}`;
       return {
         key: source?.key ?? "?",
         id,
         ...cited.locator !== undefined ? { locator: { label: "page", value: cited.locator } } : {},
-        ...prefixed ? { prefix: cited.prefix } : {},
-        ...cited.marker !== undefined ? { suffix: cited.marker } : {},
+        ...prefix !== "" ? { prefix } : {},
+        ...suffix !== "" ? { suffix } : {},
         ...cited.narrative ? { mode: "suppress-author" } : {}
       };
     });
@@ -36925,8 +37092,15 @@ function planTakeover(request) {
           paragraph: l.start + 1,
           entries: l.entries.length,
           read: l.entries.filter((e) => e.status === "read").length,
-          unread: l.entries.filter((e) => e.status === "unread").length
+          unread: l.entries.filter((e) => e.status === "unread").length,
+          ...l.endedBefore ? { ended_before: { paragraph: l.endedBefore.paragraph + 1, as_found: l.endedBefore.asFound } } : {}
         })),
+        ...result.lists.length === 0 ? {
+          list_titles: {
+            taken: LIST_TITLES,
+            near: nearTitles(reading.document).slice(0, 5).map((n) => ({ paragraph: n.paragraph + 1, as_found: n.asFound }))
+          }
+        } : {},
         look_at: {
           with_working_marker: result.brackets.flatMap((b) => b.state === "unlinked" ? [] : b.items).filter((i) => i.state === "linked" && i.marker !== undefined).length,
           to_entries_with_a_bracketed_note: linkedTo("bracketed_note"),
