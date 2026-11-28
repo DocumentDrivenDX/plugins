@@ -34272,7 +34272,7 @@ import { resolve as resolve3 } from "path";
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.22",
+  version: "0.0.23",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
@@ -48056,7 +48056,8 @@ function pageRange(a, b) {
     keep--;
   return `${a}\u2013${b.slice(-keep)}`;
 }
-function render2(corpus, texts, spec) {
+function render2(corpus, texts, spec, options = {}) {
+  let uncompared = false;
   const cited = sourceByKey(corpus, spec.cites);
   if (!cited)
     throw new ReportError(`${spec.id}: no source record has the key ${spec.cites}`);
@@ -48075,18 +48076,22 @@ function render2(corpus, texts, spec) {
     const at = textAt(texts, passage);
     if (at.state === "changed")
       throw new ReportError(`${spec.id}: page ${at.index} of ${String(passage.text)} has changed since ${segment.passage} was captured`);
-    if (at.state === "unavailable") {
-      const why = texts.notHeld([String(passage.text)]) ? "it is not held here" : "a part of it is missing or damaged";
+    const absent = at.state === "unavailable" && texts.notHeld([String(passage.text)]);
+    if (at.state === "unavailable" && !(absent && options.fromRecords)) {
+      const why = absent ? "it is not held here" : "a part of it is missing or damaged";
       throw new ReportError(`${spec.id}: the text of ${String(passage.text)} cannot be read, so ${segment.passage} cannot be copied from it; ${why}, as \`check\` explains`);
     }
-    if (at.state !== "ok" || !isObject(passage.quote) || at.text !== passage.quote.exact) {
+    const recorded = isObject(passage.quote) && typeof passage.quote.exact === "string" ? passage.quote.exact : undefined;
+    if (recorded === undefined || at.state === "ok" && at.text !== recorded) {
       throw new ReportError(`${spec.id}: the source file no longer gives the text ${segment.passage} captured`);
     }
+    if (at.state !== "ok")
+      uncompared = true;
     const anchors = passage.anchor;
     provenance.push({
       passage: segment.passage,
       address: `${String(passage.text)}/${anchors.map((a) => `${String(a.index)}:${String(a.stream)}:${String(a.start)}-${String(a.end)}`).join("+")}`,
-      labelBasis: anchors.flatMap((a) => {
+      labelBasis: at.state !== "ok" ? [] : anchors.flatMap((a) => {
         const part = at.view.part(Number(a.index));
         const basis = part?.part.front.label_basis;
         return basis === "author_statement" ? [`the label of page index ${String(a.index)} is the author's statement, not printed on the page`] : [];
@@ -48094,7 +48099,7 @@ function render2(corpus, texts, spec) {
     });
     if (n > 0)
       pieces.push(segment.join ?? " ");
-    pieces.push(at.text);
+    pieces.push(recorded);
     locators.push(String(passage.locator.value));
     labels.add(String(passage.locator.label));
   });
@@ -48131,7 +48136,7 @@ function render2(corpus, texts, spec) {
   let locator = seen.length === 1 ? seen[0] : pageRange(seen[0], seen.at(-1));
   if (spec.note)
     locator += /\d$/.test(locator) ? "n" : " n";
-  return { id: spec.id, cites: spec.cites, text, locator, label, joined, spec, provenance };
+  return { id: spec.id, cites: spec.cites, text, locator, label, joined, spec, provenance, ...uncompared ? { uncompared: true } : {} };
 }
 var quotedInNote = (text) => `\u201C${text}${/[.?!]$/.test(text) ? "" : "."}\u201D`;
 function noteCitations(note, groups) {
@@ -48254,7 +48259,7 @@ function buildReport(corpus, spec, manuscript, include = []) {
   for (const q of spec.quotations) {
     if (passages.has(q.id))
       throw new ReportError(`the quotation ${q.id} is listed twice`);
-    passages.set(q.id, render2(corpus, texts, q));
+    passages.set(q.id, render2(corpus, texts, q, { fromRecords: true }));
   }
   const get = (id, where) => {
     const p = passages.get(id);
@@ -49429,17 +49434,23 @@ async function buildReportCommand(options, dir) {
     checks: runChecks(corpus, tools()).body
   });
   built.files["evidence.json"] = ledger;
+  const uncompared = [...built.quotations.values()].filter((q) => q.uncompared).map((q) => q.id);
+  const notCompared = uncompared.length === 0 ? [] : [
+    `Not compared with source text: ${uncompared.length} of ${built.quotations.size} quotations, from works whose text is not held here, as \`check\` explains. They were copied from their passage records, so a change to one of those records would not be caught here.`
+  ];
   if (options.check) {
-    const stale = Object.entries(built.files).filter(([name, text]) => !existsSync7(join15(base, name)) || readFileSync12(join15(base, name), "utf8") !== text).map(([n]) => n);
+    const compared = Object.keys(built.files).filter((name) => uncompared.length === 0 || name !== "evidence.json");
+    const stale = compared.filter((name) => !existsSync7(join15(base, name)) || readFileSync12(join15(base, name), "utf8") !== built.files[name]);
+    const ledgerNote = uncompared.length === 0 ? [] : [`Not compared: ${rel}/evidence.json, which records what the checks found where it was built.`];
+    const after = [...notCompared, ...ledgerNote, ...problems].map((line) => `${line}
+`).join("");
     if (stale.length > 0) {
-      emit(options, { stale, problems }, `Out of date: ${stale.map((n) => `${rel}/${n}`).join(", ")}. Run build report ${rel} to rebuild.
-`);
+      emit(options, { stale, uncompared, problems }, `Out of date: ${stale.map((n) => `${rel}/${n}`).join(", ")}. Run build report ${rel} to rebuild.
+${after}`);
       return 1;
     }
-    emit(options, { stale, notes: built.notes.length, problems }, `${Object.keys(built.files).map((n) => `${rel}/${n}`).join(", ")} are current: ${built.notes.length} notes.
-${problems.join(`
-`)}${problems.length ? `
-` : ""}`);
+    emit(options, { stale, notes: built.notes.length, uncompared, problems }, `${compared.map((n) => `${rel}/${n}`).join(", ")} are current: ${built.notes.length} notes.
+${after}`);
     return problems.length > 0 ? 1 : 0;
   }
   for (const [name, text] of Object.entries(built.files))
@@ -49447,7 +49458,7 @@ ${problems.join(`
   mkdirSync7(join15(base, "build"), { recursive: true });
   writeFileSync9(join15(base, "build/notes.json"), `${JSON.stringify({ notes: built.notes }, null, 1)}
 `);
-  const lines = [`Wrote ${Object.keys(built.files).map((n) => `${rel}/${n}`).join(", ")}: ${built.notes.length} notes, about ${built.words} words before the notes.`, ledgerWords(ledger), ...problems];
+  const lines = [`Wrote ${Object.keys(built.files).map((n) => `${rel}/${n}`).join(", ")}: ${built.notes.length} notes, about ${built.words} words before the notes.`, ledgerWords(ledger), ...notCompared, ...problems];
   if (options.pdf) {
     const data = process.env.STEMMA_DATA;
     if (!data)
@@ -49463,7 +49474,7 @@ ${problems.join(`
     }
     lines.push(`Typeset ${rel}/report.pdf with Typst ${TYPST_VERSION}.`);
   }
-  emit(options, { written: Object.keys(built.files), notes: built.notes.length, problems }, `${lines.join(`
+  emit(options, { written: Object.keys(built.files), notes: built.notes.length, uncompared, problems }, `${lines.join(`
 `)}
 `);
   return problems.length > 0 ? 1 : 0;

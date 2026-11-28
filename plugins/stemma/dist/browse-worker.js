@@ -38361,7 +38361,8 @@ function pageRange(a, b) {
     keep--;
   return `${a}\u2013${b.slice(-keep)}`;
 }
-function render2(corpus, texts, spec) {
+function render2(corpus, texts, spec, options = {}) {
+  let uncompared = false;
   const cited = sourceByKey(corpus, spec.cites);
   if (!cited)
     throw new ReportError(`${spec.id}: no source record has the key ${spec.cites}`);
@@ -38380,18 +38381,22 @@ function render2(corpus, texts, spec) {
     const at = textAt(texts, passage);
     if (at.state === "changed")
       throw new ReportError(`${spec.id}: page ${at.index} of ${String(passage.text)} has changed since ${segment.passage} was captured`);
-    if (at.state === "unavailable") {
-      const why = texts.notHeld([String(passage.text)]) ? "it is not held here" : "a part of it is missing or damaged";
+    const absent = at.state === "unavailable" && texts.notHeld([String(passage.text)]);
+    if (at.state === "unavailable" && !(absent && options.fromRecords)) {
+      const why = absent ? "it is not held here" : "a part of it is missing or damaged";
       throw new ReportError(`${spec.id}: the text of ${String(passage.text)} cannot be read, so ${segment.passage} cannot be copied from it; ${why}, as \`check\` explains`);
     }
-    if (at.state !== "ok" || !isObject(passage.quote) || at.text !== passage.quote.exact) {
+    const recorded = isObject(passage.quote) && typeof passage.quote.exact === "string" ? passage.quote.exact : undefined;
+    if (recorded === undefined || at.state === "ok" && at.text !== recorded) {
       throw new ReportError(`${spec.id}: the source file no longer gives the text ${segment.passage} captured`);
     }
+    if (at.state !== "ok")
+      uncompared = true;
     const anchors = passage.anchor;
     provenance.push({
       passage: segment.passage,
       address: `${String(passage.text)}/${anchors.map((a) => `${String(a.index)}:${String(a.stream)}:${String(a.start)}-${String(a.end)}`).join("+")}`,
-      labelBasis: anchors.flatMap((a) => {
+      labelBasis: at.state !== "ok" ? [] : anchors.flatMap((a) => {
         const part = at.view.part(Number(a.index));
         const basis = part?.part.front.label_basis;
         return basis === "author_statement" ? [`the label of page index ${String(a.index)} is the author's statement, not printed on the page`] : [];
@@ -38399,7 +38404,7 @@ function render2(corpus, texts, spec) {
     });
     if (n > 0)
       pieces.push(segment.join ?? " ");
-    pieces.push(at.text);
+    pieces.push(recorded);
     locators.push(String(passage.locator.value));
     labels.add(String(passage.locator.label));
   });
@@ -38436,7 +38441,7 @@ function render2(corpus, texts, spec) {
   let locator = seen.length === 1 ? seen[0] : pageRange(seen[0], seen.at(-1));
   if (spec.note)
     locator += /\d$/.test(locator) ? "n" : " n";
-  return { id: spec.id, cites: spec.cites, text, locator, label, joined, spec, provenance };
+  return { id: spec.id, cites: spec.cites, text, locator, label, joined, spec, provenance, ...uncompared ? { uncompared: true } : {} };
 }
 var quotedInNote = (text) => `\u201C${text}${/[.?!]$/.test(text) ? "" : "."}\u201D`;
 function noteCitations(note, groups) {
@@ -47709,7 +47714,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.22",
+  version: "0.0.23",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
