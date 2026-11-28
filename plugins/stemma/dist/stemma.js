@@ -18933,8 +18933,8 @@ var require_citeproc_commonjs = __commonJS(function(exports, module) {
 });
 
 // packages/cli/src/main.ts
-import { existsSync as existsSync8, readFileSync as readFileSync12 } from "fs";
-import { join as join15, resolve as resolve12 } from "path";
+import { existsSync as existsSync9, readFileSync as readFileSync13 } from "fs";
+import { join as join17, resolve as resolve13 } from "path";
 import { parseArgs } from "util";
 
 // packages/records/src/json.ts
@@ -19180,7 +19180,10 @@ var FULLY_CHECKED_KINDS = new Set([
   "note",
   "claim",
   "attestation",
-  "authorship_mark"
+  "authorship_mark",
+  "chapter",
+  "import_batch",
+  "intake_item"
 ]);
 var SOURCE_BINDING_FIELDS = [
   "type",
@@ -19337,15 +19340,31 @@ function blockText(block, asConverted = false) {
   });
   return decodeText(block.role === "table" ? tableText(plain) : plain);
 }
-function streamsOf(blocks, asConverted = false) {
-  const of = (roles) => blocks.filter((b) => roles.includes(b.role)).map((b) => blockText(b, asConverted)).filter((t) => t !== "").join(`
-`);
-  return { main: of(MAIN_ROLES), notes: of(NOTE_ROLES), furniture: of(FURNITURE_ROLES) };
+var made = new WeakMap;
+function readBlocks(blocks) {
+  made.set(blocks, new Map);
+  return blocks;
 }
-var textDigest = (blocks) => {
+function madeOnce(blocks, name, make) {
+  const kept = made.get(blocks);
+  if (!kept)
+    return make();
+  if (!kept.has(name))
+    kept.set(name, make());
+  return kept.get(name);
+}
+function streamsOf(blocks, asConverted = false) {
+  const make = () => {
+    const of = (roles) => blocks.filter((b) => roles.includes(b.role)).map((b) => blockText(b, asConverted)).filter((t) => t !== "").join(`
+`);
+    return { main: of(MAIN_ROLES), notes: of(NOTE_ROLES), furniture: of(FURNITURE_ROLES) };
+  };
+  return { ...madeOnce(blocks, asConverted ? "streams as converted" : "streams", make) };
+}
+var textDigest = (blocks) => madeOnce(blocks, "text digest", () => {
   const { main, notes, furniture } = streamsOf(blocks);
   return digest({ furniture, main, notes });
-};
+});
 var fileDigest = (text) => sha256(text.replace(/\r\n/g, `
 `));
 function noteMarks(blocks) {
@@ -22098,6 +22117,9 @@ var TYPES = {
         value: "LossItem"
       },
       many: true
+    },
+    separate: {
+      type: "boolean"
     }
   },
   Project: {
@@ -25086,6 +25108,11 @@ function checkRules(record, problems) {
     if (typeof value === "number" && value < 0)
       problems.push(invalid("bad_size", field));
   };
+  if (record.kind === "import_batch")
+    size(record.size, "/size");
+  if (record.kind === "chapter" && typeof record.manuscript_path === "string" && record.manuscript_path !== `manuscript/${String(record.id)}.md`) {
+    problems.push(invalid("bad_address", "/manuscript_path"));
+  }
   if (record.kind === "upstream") {
     size(record.size, "/size");
     if (Array.isArray(record.locations))
@@ -25357,7 +25384,7 @@ function loadPart(file, paged) {
     canonical: grammar.length > 0 || text.replace(/\r\n/g, `
 `) === serializePart(split.front, blocks)
   };
-  return { loaded, part: { index: Number(split.front.index), path: file.path, front: split.front, blocks } };
+  return { loaded, part: { index: Number(split.front.index), path: file.path, front: split.front, blocks: readBlocks(blocks) } };
 }
 function loadText(directory, files, manifest) {
   const data = manifest.data ?? {};
@@ -26502,8 +26529,8 @@ function rulesResults(corpus) {
 var list = (value) => Array.isArray(value) ? value.filter(isObject) : [];
 var atOf = (data, field) => String(isObject(data[field]) ? data[field].at : "");
 var reconversions = (corpus, text) => activeWhere(corpus, "comparison_run", "text", text).filter((r) => r.data.method === "reconversion").sort((a, b) => atOf(b.data, "run").localeCompare(atOf(a.data, "run")) || (a.path < b.path ? 1 : -1));
-var comparedDigest = (method, blocks) => method === "reconversion" ? sha256(`${textDigest(blocks)}
-${asConverted(blocks)}`) : textDigest(blocks);
+var comparedDigest = (method, blocks) => method === "reconversion" ? madeOnce(blocks, "reconversion digest", () => sha256(`${textDigest(blocks)}
+${asConverted(blocks)}`)) : textDigest(blocks);
 function currentRun(run, text, tools) {
   const now = new Map(text.parts.map((p) => [p.index, comparedDigest(String(run.method), p.blocks)]));
   const pages = list(run.pages);
@@ -26865,7 +26892,7 @@ function refuseOtherSyntax(line, afterParagraph) {
   if (TABLE_RULE.test(text))
     throw unsupported("table", where(line));
 }
-function readBlocks(source) {
+function readBlocks2(source) {
   const chapter = { blocks: [], notes: new Map };
   parse(source, { list: false }, chapter, chapter.blocks);
   return chapter;
@@ -27229,6 +27256,203 @@ function splitSentences(text, whole = []) {
   }
   return out;
 }
+// packages/manuscript/src/write.ts
+function tidy(text, offsets) {
+  const flat = text.replace(/[^\S\n]/g, (c) => c === " " || /\p{Zs}/u.test(c) ? c : " ").replace(/(?!\n)\p{Cc}/gu, " ");
+  const keep = new Array(flat.length).fill(true);
+  for (const m of flat.matchAll(/[ ]*\n[ \n]*/g)) {
+    let broken = false;
+    for (let i = m.index;i < m.index + m[0].length; i++) {
+      if (flat[i] === `
+` && !broken)
+        broken = true;
+      else
+        keep[i] = false;
+    }
+  }
+  const first = Math.min(flat.length, ...offsets);
+  const last = Math.max(0, ...offsets);
+  let from = 0;
+  let to = flat.length;
+  while (from < Math.min(to, first) && (!keep[from] || /\s/.test(flat[from])))
+    from++;
+  while (to > Math.max(from, last) && (!keep[to - 1] || /\s/.test(flat[to - 1])))
+    to--;
+  const moved = [];
+  let out = "";
+  for (let i = 0;i <= flat.length; i++) {
+    moved[i] = out.length;
+    if (i < flat.length && keep[i] && i >= from && i < to)
+      out += flat[i];
+  }
+  return { text: out, offsets: offsets.map((o) => moved[Math.max(0, Math.min(o, flat.length))]) };
+}
+var ALWAYS = new Set([..."\\`*_[]{}<@^"]);
+var AT_LINE_START = new Set([..."#>-+=|~:"]);
+function escaped(text, start, end, heading) {
+  let out = "";
+  for (let i = start;i < end; i++) {
+    const c = text[i];
+    if (c === `
+`) {
+      out += "\\\n";
+      continue;
+    }
+    const lineStart = i === 0 || text[i - 1] === `
+`;
+    let escape = ALWAYS.has(c);
+    if (c === "#" && heading)
+      escape = true;
+    if (lineStart && AT_LINE_START.has(c))
+      escape = true;
+    if (c === "&" && /^&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});/.test(text.slice(i)))
+      escape = true;
+    if ((c === "." || c === ")") && /(?:^|\n)\d{1,9}$/.test(text.slice(Math.max(0, i - 11), i)))
+      escape = true;
+    out += escape ? `\\${c}` : c;
+  }
+  return out;
+}
+var value = (text) => `"${text.replace(/\s+/g, " ").replace(/[\\"]/g, "\\$&")}"`;
+function writeCluster(items) {
+  return `[${items.map((item) => [
+    `@${item.key}`,
+    ...item.id !== undefined ? [`id=${value(item.id)}`] : [],
+    ...item.locator ? [`${item.locator.label}=${value(item.locator.value)}`] : [],
+    ...item.prefix !== undefined ? [`prefix=${value(item.prefix)}`] : [],
+    ...item.suffix !== undefined ? [`suffix=${value(item.suffix)}`] : [],
+    ...item.mode !== undefined ? [`mode=${value(item.mode)}`] : []
+  ].join(" ")).join("; ")}]`;
+}
+var sentenceAt = (ranges, offset) => Math.max(0, ranges.findLastIndex((r) => r.start < offset));
+function writeChapter(chapter, newClaimId) {
+  const claims = [];
+  const meant = [];
+  const items = [];
+  const notes = new Map(chapter.notes.map((n) => [n.label, n]));
+  const textBlocks = (note) => note.blocks.filter((b) => b.kind === "text");
+  const citationOnly = (note) => note.blocks.every((b) => b.kind === "text" && !/[\p{L}\p{N}]/u.test(b.text));
+  const block = (out, note) => {
+    if (out.kind === "unconverted") {
+      const lines = out.lines.flatMap((l) => l.split(`
+`)).map((l) => /^:::[ \t]*$/.test(l) ? ` ${l}.` : l);
+      meant.push({ kind: "unconverted", text: lines.join(`
+`), ...note ? { note: note.label } : {} });
+      return [`::: unconverted {id="${out.id}"}`, ...lines, ":::"].join(`
+`);
+    }
+    const heading = out.level !== undefined;
+    const text = heading ? out.text.replace(/\n/g, " ") : out.text;
+    meant.push({ kind: heading ? "heading" : "paragraph", text, ...note ? { note: note.label } : {} });
+    for (const event of out.events)
+      if ("cluster" in event)
+        items.push(...event.cluster);
+    const ranges = splitSentences(text, doubleQuotes(text).pairs);
+    if (ranges.length === 0 && out.events.length > 0)
+      ranges.push({ start: 0, end: text.length });
+    const spans = [];
+    if (!note || !citationOnly(note)) {
+      for (const [index, range] of ranges.entries()) {
+        const own = out.events.map((event, n) => ({ event, n })).filter(({ event }) => sentenceAt(ranges, event.at) === index);
+        const cited = own.flatMap(({ event }) => {
+          if ("cluster" in event)
+            return event.cluster;
+          const referred = notes.get(event.marker);
+          return referred && citationOnly(referred) ? textBlocks(referred).flatMap((b) => b.events.flatMap((e) => ("cluster" in e) ? e.cluster : [])) : [];
+        });
+        if (cited.length === 0 || !/[\p{L}\p{N}]/u.test(text.slice(range.start, range.end)))
+          continue;
+        const claim = { id: newClaimId(), items: cited.flatMap((c) => c.id === undefined ? [] : [c.id]) };
+        claims.push(claim);
+        spans.push({
+          claim,
+          start: Math.min(range.start, ...own.map(({ event }) => event.at)),
+          end: Math.max(range.end, ...own.map(({ event }) => event.at)),
+          first: own[0]?.n ?? 0,
+          last: own.at(-1)?.n ?? -1
+        });
+      }
+    }
+    let markup = "";
+    let done = 0;
+    let next = 0;
+    const upTo = (to) => {
+      if (to > done)
+        markup += escaped(text, done, to, heading);
+      done = Math.max(done, to);
+    };
+    const beforeBracket = () => {
+      if (done > 0 && text[done - 1] === "!" && markup.endsWith("!"))
+        markup = `${markup.slice(0, -1)}\\!`;
+    };
+    const event = (n) => {
+      const e = out.events[n];
+      upTo(e.at);
+      beforeBracket();
+      markup += "cluster" in e ? writeCluster(e.cluster) : `[^${e.marker}]`;
+      if ("marker" in e && text[e.at] === ":" && done === e.at) {
+        markup += "\\:";
+        done++;
+      }
+    };
+    for (const span of spans) {
+      while (next < out.events.length && next < span.first)
+        event(next++);
+      upTo(span.start);
+      beforeBracket();
+      markup += "[";
+      while (next <= span.last)
+        event(next++);
+      upTo(span.end);
+      markup += `]{.claim ids="${span.claim.id}"}`;
+    }
+    while (next < out.events.length)
+      event(next++);
+    upTo(text.length);
+    return heading ? `${"#".repeat(out.level)} ${markup}` : markup;
+  };
+  const body = chapter.blocks.map((b) => block(b, undefined));
+  const definitions = chapter.notes.map((note) => {
+    const written = note.blocks.map((b) => block(b, note)).join(`
+
+`);
+    return `[^${note.label}]: ${written.split(`
+`).map((l, n) => n === 0 || l === "" ? l : `  ${l}`).join(`
+`)}`;
+  });
+  return { text: `${[...body, ...definitions].join(`
+
+`)}
+`, claims, meant, items };
+}
+function verifyChapter(read, written) {
+  const problems = [];
+  const shown = (b) => JSON.stringify([b.note ?? "", b.kind, b.kind === "unconverted" ? b.text.trimEnd() : b.text]);
+  const meant = written.meant.map(shown).sort();
+  const found = read.blocks.map(shown).sort();
+  if (meant.length !== found.length)
+    problems.push(`${meant.length} blocks were written and ${found.length} read`);
+  const missing = meant.findIndex((m, i) => m !== found[i]);
+  if (missing >= 0)
+    problems.push("a block does not read back as its own text");
+  const item = (c) => JSON.stringify([c.id, c.key, c.locator?.label, c.locator?.value, c.prefix?.replace(/\s+/g, " "), c.suffix?.replace(/\s+/g, " "), c.mode]);
+  const wanted = written.items.map(item).sort();
+  const got = read.citations.map(item).sort();
+  if (JSON.stringify(wanted) !== JSON.stringify(got))
+    problems.push("the citations read differ from those written");
+  const spans = new Map(read.claims.flatMap((span) => span.ids.map((id) => [id, span])));
+  for (const claim of written.claims) {
+    const span = spans.get(claim.id);
+    const inside = new Set(span?.citations.map((c) => c.id));
+    if (!span || claim.items.some((id) => !inside.has(id))) {
+      problems.push("a claim span does not hold the citations of its sentence");
+      break;
+    }
+  }
+  if (read.claims.length !== written.claims.length)
+    problems.push("the claim spans read differ from those written");
+  return problems;
+}
 
 // packages/manuscript/src/index.ts
 var CHAPTER_PATH = /^manuscript\/([^/]+)\.md$/;
@@ -27236,11 +27460,11 @@ var bare = (text) => {
   const trimmed = normalizeSentence(text);
   return /^(?:".*"|\u201C.*\u201D)$/s.test(trimmed) ? trimmed.slice(1, -1) : trimmed;
 };
-var sentenceAt = (ranges, offset) => Math.max(0, ranges.findLastIndex((r) => r.start < offset));
+var sentenceAt2 = (ranges, offset) => Math.max(0, ranges.findLastIndex((r) => r.start < offset));
 function readChapter(path, id, source) {
   const lines = source.split(`
 `).map((text, i) => ({ text, line: i + 1, column: 1 }));
-  const raw = readBlocks(lines);
+  const raw = readBlocks2(lines);
   const chapter = {
     path,
     id,
@@ -27311,7 +27535,7 @@ function readChapter(path, id, source) {
     ].sort((a, b) => a.line - b.line || a.column - b.column);
     for (const event of events) {
       const here = carrier ?? {
-        sentence: parsed.sentences[sentenceAt(parsed.ranges, event.offset)],
+        sentence: parsed.sentences[sentenceAt2(parsed.ranges, event.offset)],
         block: parsed.index,
         offset: event.offset
       };
@@ -29773,6 +29997,97 @@ function quotePageResults(corpus, texts = new SourceTexts(corpus)) {
   });
 }
 
+// packages/core/src/intake-groups.ts
+var NOT_YET = "No command settles takeover items yet (`rounds` is not built).";
+var SAID = {
+  list_entry: [
+    "reference-list entries, each now a source holding only the entry's text, its author family names and its year",
+    "Add a copy of each cited work with `source capture` and `source convert --source <id>`, or record its details with `source enrich`."
+  ],
+  list_entry_unread: [
+    "reference-list entries whose authors or year could not be read; no citation is linked to them",
+    `Look at each entry. Its source holds only the text as found. ${NOT_YET}`
+  ],
+  citation_no_list: [
+    "citations in a part of the manuscript that no reference list serves",
+    `Where you know the source, write its key in place of \`?\` in the chapter file under manuscript/. ${NOT_YET}`
+  ],
+  citation_several_entries: [
+    "citations that more than one list entry matches",
+    `Choose the source, and write its key in place of \`?\` in the chapter file under manuscript/. ${NOT_YET}`
+  ],
+  citation_unread_entry: [
+    "citations that an unread or look-alike entry could be the one meant by",
+    `Check the candidates, and write the right key in place of \`?\` in the chapter file under manuscript/. ${NOT_YET}`
+  ],
+  citation_no_entry: [
+    "citations that no entry of the chapter's list matches",
+    `Check the spelling and year against the list. Where you know the source, write its key in place of \`?\` in the chapter file under manuscript/. ${NOT_YET}`
+  ],
+  note_without_author_date: [
+    "notes with no author-date citation; full and short references typed in notes are not read yet",
+    "Check each by hand. Their text is in the chapter file, and nothing in them is linked to a source unless it says so."
+  ],
+  table: ["tables, kept as unconverted text that no check reads", "Check their citations, quotations and figures by hand."],
+  note_not_in_text: ["notes referred to only from a table or a reference list, kept as unconverted text that no check reads", "Check them by hand."],
+  comment: ["Word comments, kept here and not in the chapter", "Read them; they are the comment writer's words and change nothing."],
+  reference_field: [
+    "reference-manager fields whose embedded data was not decoded; only the visible text was read",
+    "Compare the visible citation with what your reference manager holds."
+  ],
+  hidden_text: ["hidden text, which is now ordinary text in the chapter", "Delete it from the chapter file if it does not belong."],
+  original_changed: [
+    "files that changed after they were taken over; the change is not applied",
+    "Keep working in the Stemma copy, or run takeover with --separate if it is a different text."
+  ]
+};
+var UNREAD = ["", "Check this content in the original; it is not in the chapter."];
+var takeoverSaid = (reason) => {
+  const [label, next] = SAID[reason] ?? [`items the Word reader reported and did not convert (${reason.replaceAll("_", " ")})`, UNREAD[1]];
+  return { label, next_step: next };
+};
+var text2 = (file, name) => {
+  const found = file.data[name];
+  return typeof found === "string" ? found : undefined;
+};
+var order = (item) => Number(/paragraph (\d+)/.exec(item.position ?? "")?.[1] ?? 0);
+function openTakeover(corpus, batch) {
+  const chosen = new Set(active(corpus, "round_choice").map((c) => c.data.item));
+  const open = active(corpus, "intake_item").filter((f) => !chosen.has(idOf(f)));
+  const mine = batch === undefined ? open : open.filter((f) => f.data.import === batch);
+  const groups = new Map;
+  const unlinked = {};
+  for (const file of mine) {
+    const category = String(file.data.category);
+    const reason = String(file.data.reason);
+    if (category === "year_parenthesis") {
+      unlinked[reason] = (unlinked[reason] ?? 0) + 1;
+      continue;
+    }
+    const key = `${category}\x00${reason}`;
+    const group = groups.get(key) ?? { category, reason, count: 0, ...takeoverSaid(reason), items: [] };
+    groups.set(key, group);
+    const position = text2(file, "document_position");
+    const found = text2(file, "as_found");
+    group.items.push({ id: idOf(file), ...position !== undefined ? { position } : {}, ...found !== undefined ? { as_found: found } : {} });
+    group.count++;
+  }
+  for (const group of groups.values())
+    group.items.sort((a, b) => order(a) - order(b) || compareCodePoints(a.id, b.id));
+  const same = new Map;
+  for (const file of open) {
+    const found = text2(file, "as_found");
+    if (!String(file.data.reason).startsWith("list_entry") || found === undefined)
+      continue;
+    same.set(found, [...same.get(found) ?? [], idOf(file)]);
+  }
+  return {
+    groups: [...groups.values()].sort((a, b) => compareCodePoints(a.category, b.category) || compareCodePoints(a.reason, b.reason)),
+    repeats: [...same].filter(([, ids]) => ids.length > 1).map(([as_found, ids]) => ({ as_found, items: ids.sort(compareCodePoints) })).sort((a, b) => compareCodePoints(a.as_found, b.as_found)),
+    left_unlinked: { count: Object.values(unlinked).reduce((a, b) => a + b, 0), by_reason: unlinked }
+  };
+}
+
 // packages/core/src/run.ts
 function recordResults(corpus) {
   return [corpus.settings, ...corpus.records, ...corpus.partFiles].flatMap(fileResults).concat(rulesResults(corpus));
@@ -29855,6 +30170,7 @@ function runChecks(corpus, tools) {
   const results = annotate(corpus, sortResults(Object.entries(IMPLEMENTED_CHECKS).flatMap(([check, run]) => guarded(check, corpus, (c) => run(c, context), errors))));
   const skipped = notRun(corpus);
   const unreviewed = unreviewedItems(corpus);
+  const takeover = openTakeover(corpus);
   const count = (test) => results.filter(test).length;
   const summary = {
     pass: count((r) => r.outcome === "pass"),
@@ -29885,6 +30201,7 @@ function runChecks(corpus, tools) {
     not_run: skipped,
     verification: activeTexts(corpus).map(([, text]) => coverageOf(corpus, text, tools)),
     unreviewed,
+    ...takeover.groups.length > 0 || takeover.left_unlinked.count > 0 ? { takeover } : {},
     redaction: "none",
     label: label(results, skipped),
     summary
@@ -30531,11 +30848,97 @@ function notRun(corpus) {
     missing.add("record.valid");
   return [...missing].sort().map((check) => ({ check, reason: "not_implemented" }));
 }
+// packages/core/src/render-takeover.ts
+var PLACES = 8;
+var WIDTH = 110;
+var short = (text) => {
+  const line = printable(text);
+  return line.length > WIDTH ? `${line.slice(0, WIDTH - 1)}\u2026` : line;
+};
+function groupLines(group, n) {
+  return [
+    "",
+    `${n}. ${group.label[0].toUpperCase()}${group.label.slice(1)}: ${group.count}  [${group.reason}]`,
+    `   What to do: ${group.next_step}`,
+    ...group.items.slice(0, PLACES).map((i) => `   - ${printable(i.position ?? i.id)}${i.as_found === undefined ? "" : `: ${short(i.as_found)}`}`),
+    ...group.count > PLACES ? [`   - and ${group.count - PLACES} more`] : []
+  ];
+}
+var unlinkedLine = ({ left_unlinked: left }) => left.count === 0 ? [] : [
+  "",
+  `${left.count} bracketed year(s) were left as text and linked to nothing: ${Object.entries(left.by_reason).sort(([a], [b]) => compareCodePoints(a, b)).map(([r, c]) => `${r.replaceAll("_", " ")} ${c}`).join(", ")}.`,
+  "They are not findings and do not change the label. Each is listed in the project's intake items."
+];
+function renderOpenTakeover(open) {
+  const lines = [];
+  if (open.groups.length > 0) {
+    lines.push("", "OPEN TAKEOVER ITEMS: what takeover could not settle or read. They are not findings and do not change the label.");
+    open.groups.forEach((group, i) => lines.push(...groupLines(group, i + 1)));
+  }
+  if (open.repeats.length > 0) {
+    lines.push("", `${open.repeats.length} reference-list entr${open.repeats.length === 1 ? "y is" : "ies are"} repeated word for word. Nothing was merged:`, ...open.repeats.slice(0, PLACES).map((r) => `   - ${r.items.length} times: ${short(r.as_found)}`), ...open.repeats.length > PLACES ? [`   - and ${open.repeats.length - PLACES} more`] : []);
+  }
+  lines.push(...unlinkedLine(open));
+  return lines;
+}
+function whereToStart(body) {
+  const causes = new Map;
+  for (const result of body.results.filter((r) => r.open)) {
+    const key = `${result.check}\x00${result.reason_code ?? ""}`;
+    const cause = causes.get(key) ?? { check: result.check, reason: result.reason_code ?? result.outcome, places: 0, sources: new Set, next: result.suggestions[0] ?? "" };
+    causes.set(key, cause);
+    cause.places++;
+    if (result.source)
+      cause.sources.add(result.source);
+  }
+  const open = body.takeover.groups;
+  const items = open.reduce((n, g) => n + g.count, 0);
+  const takeoverLine = items === 0 ? [] : [`   Also ${items} open takeover item(s) in ${open.length} group(s), listed under OPEN TAKEOVER ITEMS after the findings.`];
+  if (causes.size === 0)
+    return takeoverLine.length > 0 ? ["", ...takeoverLine] : [];
+  const ordered = [...causes.values()].sort((a, b) => b.places - a.places || compareCodePoints(a.check, b.check) || compareCodePoints(a.reason, b.reason));
+  return [
+    "",
+    "WHERE TO START: each cause once, with how many results it has. Every result is listed below.",
+    ...ordered.flatMap((c) => [
+      `   ${String(c.places).padStart(5)}  ${CHECK_DESCRIPTIONS[c.check] ?? c.check}: ${c.reason.replaceAll("_", " ")}${c.sources.size > 0 ? `, ${c.sources.size} source(s)` : ""}  [${c.check}]`,
+      ...c.next ? [`          What to do: ${c.next}`] : []
+    ]),
+    ...takeoverLine
+  ];
+}
+function renderTakeover(body) {
+  const { counts, author_date: dates, look_at: look } = body;
+  const lines = [
+    `Took over ${printable(body.original.name)} into ${body.chapter.path} ("${short(body.chapter.title)}"; ${body.chapter.division}).`,
+    "Everything is unverified: nothing here has been checked against a source. The original was only read.",
+    "No Word file saved by a real tool has been tested, so compare the chapter with your original.",
+    "",
+    body.reference_lists.length === 0 ? "No reference list was found, so no citation is linked." : body.reference_lists.map((l) => `Reference list "${printable(l.title)}" at paragraph ${l.paragraph}: ${l.entries} entries, ${l.read} read and ${l.unread} unread.`).join(`
+`),
+    `Bracketed years examined: ${dates.examined}: ${dates.linked} linked, ${dates.unresolved} unresolved, ${dates.unlinked} left as text.`,
+    `Citations written: ${counts.citations}: ${counts.bound} linked to one list entry, ${counts.ambiguous} unresolved (key ?). A link names an entry; it verifies nothing.`,
+    `Footnotes: ${counts.footnotes}. Endnotes: ${counts.endnotes}. Notes with no author-date citation: ${counts.unclassified}.`,
+    `Sources made from list entries: ${counts.sources}. Claims, unreviewed: ${counts.claims}.`,
+    `Quotations in double quotation marks: ${counts.quotations.attributed} tied to one citation, ${counts.quotations.unattributed} not. Each one not tied to a citation is an open finding in \`check\`.`,
+    `Word comments: ${body.comments}. Tracked changes: ${body.tracked_changes}.${body.tracked_changes > 0 ? ` ${body.revision_view}` : ""}`
+  ];
+  if (look.with_working_marker + look.to_entries_with_a_bracketed_note + look.to_entries_with_a_long_surname_form > 0) {
+    lines.push(`Linked citations to look at by hand: ${look.with_working_marker} with a working marker, ${look.to_entries_with_a_bracketed_note} to an entry with a bracketed note, ${look.to_entries_with_a_long_surname_form} to an entry whose author names may run together.`);
+  }
+  lines.push(...renderOpenTakeover(body.takeover));
+  lines.push("", "Not carried into the chapter:", ...body.not_converted.map((n) => `   - ${short(n)}`));
+  lines.push("", "Limits of this version:", ...body.coverage.map((n) => `   - ${n}`));
+  lines.push("", "Next: run `check` for the findings, grouped by cause.");
+  return lines.join(`
+`);
+}
+
 // packages/core/src/render.ts
 function groupResults(results) {
   const groups = new Map;
   for (const result of results) {
-    const key = result.evidence.find((e) => e.name === "key" || e.name === "points_at");
+    const key = result.check === "bib.uncited" ? undefined : result.evidence.find((e) => e.name === "key" || e.name === "points_at");
     const cause = [result.check, result.reason_code ?? "", key?.value ?? ""].join("\x00");
     groups.set(cause, [...groups.get(cause) ?? [], result]);
   }
@@ -30617,6 +31020,8 @@ function renderReport(body) {
     lines.push(`OPEN FINDINGS: ${parts.join(", ")}. Nothing is blocked.`);
   }
   lines.push(`Checked the whole project: ${summary.pass} result(s) passed.`);
+  if (body.takeover)
+    lines.push(...whereToStart(body));
   lines.push(...renderFindings(body.results));
   lines.push(...coverageSummary(body.results));
   lines.push(...quotationNotes(body.results));
@@ -30626,6 +31031,8 @@ function renderReport(body) {
     for (const r of dismissed)
       lines.push(`   - ${printable(r.subject)} [${r.check}] ${r.message}`, ...noteLines(r));
   }
+  if (body.takeover)
+    lines.push(...renderOpenTakeover(body.takeover));
   const confirmed = body.results.filter((r) => r.confirmed_by !== undefined);
   if (confirmed.length > 0) {
     lines.push("", "For information: a person recorded what they saw for these details, which nothing else here shows. They are confirmed by the author, not verified.");
@@ -31844,7 +32251,14 @@ var NO_HIGHLIGHT = {
   right_to_left: "A quoted line holds right-to-left text, whose order cannot be tied to places with certainty.",
   ligature: "A quoted word holds a ligature, one shape for several letters.",
   unclear_positions: "The places of the quoted letters cannot be told with certainty: what is drawn does not agree, letter for letter, with the page\u2019s text.",
-  recognition_layer: "The only positions are those of an invisible text layer over an image, as a scan put through character recognition has. Nothing can check that they lie on the printed words.",
+  recognition_layer: "The quoted words are invisible text over a picture, on a page that is not read as a scan, since solid pictures cover too little of it or too much of its text is seen. So no place is estimated.",
+  no_text_layer: "The page of the PDF has no text layer, as a scan that has not been put through character recognition has none. Nothing is recognized in it, so no place can be estimated.",
+  scan_weak_match: "This page reads as a scan. The quoted words were not found closely enough in its text that is not seen to estimate their place.",
+  scan_ambiguous: "This page reads as a scan. More than one place in its text that is not seen could be the quoted words, and the words around them do not settle which.",
+  scan_context: "This page reads as a scan. Its text that is not seen has one place like the quoted words, but the words around that place are not those around them in the source text.",
+  scan_differs: "This page reads as a scan. The closest place in its text that is not seen differs from the quoted words in a number or in a word of denial, such as \u201Cnot\u201D, so it may say something else.",
+  scan_short: "This page reads as a scan. The quoted words are too short to be looked for in its text that is not seen with confidence.",
+  scan_off_page: "This page reads as a scan. Its text that is not seen puts quoted words off the page.",
   invisible_text: "The quoted words are in text that is drawn invisibly.",
   hidden_text: "Quoted words may not be seen where the text layer places them: they are drawn in a light or transparent color, too small, without a shape, clipped, or off the page.",
   covered: "Something else is painted over or under quoted words, such as an image, a line, or a colored area, so they may not be seen there.",
@@ -32379,7 +32793,7 @@ var figureOf = (image) => {
   const alt = squeeze(cleanText(image.attrs.alt ?? "")).trim();
   return textBlock("figure", alt ? `Image with the alternative text: ${alt}` : "Image with no alternative text.", { by: "software:stemma-convert", basis: "markup" });
 };
-var tidy = (content) => content.split(`
+var tidy2 = (content) => content.split(`
 `).map((l) => l.trim()).join(`
 `).trim();
 function walkHtml(document, builder) {
@@ -32403,7 +32817,7 @@ function walkHtml(document, builder) {
       builder.add(figure);
   };
   const flush = (role) => {
-    const content = tidy(loose.join(""));
+    const content = tidy2(loose.join(""));
     loose = [];
     if (content)
       emit(block(role, content, { basis: "markup" }));
@@ -32420,7 +32834,7 @@ function walkHtml(document, builder) {
         continue;
       if (isBoilerplate(child)) {
         flush(role);
-        const text = tidy(phrase(child, () => {}, []));
+        const text = tidy2(phrase(child, () => {}, []));
         if (text)
           emit(block("boilerplate", text, { basis: "markup" }));
       } else if (isPageMarker(child)) {
@@ -32429,20 +32843,20 @@ function walkHtml(document, builder) {
         breakNow();
       } else if (isNoteBody(child)) {
         flush(role);
-        const text = tidy(phrase(child, onPage, figures));
+        const text = tidy2(phrase(child, onPage, figures));
         const first = /^\[?([0-9]{1,4}|[*\u2020\u2021\u00A7])\]?[.:)]?\s/.exec(text)?.[1] ?? find(child, "a").map((a) => squeeze(textOf2(a)).trim().replace(/^\[|\]$/g, "")).find(Boolean);
         emit(block("footnote", text, { ...first ? { label: first } : {}, basis: "markup" }));
       } else if (/^h[1-6]$/.test(child.name)) {
         flush(role);
-        const content = tidy(phrase(child, onPage, figures));
+        const content = tidy2(phrase(child, onPage, figures));
         breakNow();
         if (content)
           emit(block("heading", content, { level: child.name.slice(1), basis: "markup" }), squeeze(textOf2(child)).trim());
       } else if (child.name === "table") {
         flush(role);
         for (const caption of find(child, "caption"))
-          emit(block("caption", tidy(phrase(caption, onPage, figures)), { basis: "markup" }));
-        const rows = find(child, "tr").map((tr) => `| ${tr.children.filter((c) => typeof c !== "string" && (c.name === "td" || c.name === "th")).map((c) => tidy(phrase(c, onPage, figures)).replace(/\n/g, " ").replace(/\|/g, "\\|")).join(" | ")} |`);
+          emit(block("caption", tidy2(phrase(caption, onPage, figures)), { basis: "markup" }));
+        const rows = find(child, "tr").map((tr) => `| ${tr.children.filter((c) => typeof c !== "string" && (c.name === "td" || c.name === "th")).map((c) => tidy2(phrase(c, onPage, figures)).replace(/\n/g, " ").replace(/\|/g, "\\|")).join(" | ")} |`);
         emit(block("table", rows.join(`
 `), { basis: "markup" }));
         breakNow();
@@ -33096,19 +33510,19 @@ import { spawnSync as spawnSync2 } from "child_process";
 import {
   appendFileSync,
   closeSync as closeSync2,
-  existsSync as existsSync2,
+  existsSync as existsSync3,
   lstatSync as lstatSync3,
-  mkdirSync as mkdirSync3,
+  mkdirSync as mkdirSync4,
   openSync as openSync2,
   readdirSync as readdirSync2,
-  readFileSync as readFileSync3,
+  readFileSync as readFileSync4,
   readSync as readSync2,
   realpathSync as realpathSync2,
-  renameSync as renameSync3,
-  rmSync as rmSync3,
-  writeFileSync as writeFileSync3
+  renameSync as renameSync4,
+  rmSync as rmSync4,
+  writeFileSync as writeFileSync4
 } from "fs";
-import { dirname as dirname2, isAbsolute as isAbsolute2, join as join4, relative as relative2, resolve as resolve2, sep as sep2 } from "path";
+import { dirname as dirname3, isAbsolute as isAbsolute2, join as join5, relative as relative2, resolve as resolve2, sep as sep2 } from "path";
 
 // packages/workspace/src/fetch.ts
 import { lookup } from "dns/promises";
@@ -33474,22 +33888,107 @@ function readOutputFile(directory, name) {
 }
 var outputExists = (directory, name) => lstatSync2(join3(directory, name), { throwIfNoEntry: false }) !== undefined;
 var removeOutputFile = (directory, name) => rmSync2(join3(directory, name), { force: true });
+// packages/workspace/src/staged.ts
+import { existsSync as existsSync2, mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync3, rmSync as rmSync3, writeFileSync as writeFileSync3 } from "fs";
+import { dirname as dirname2, join as join4 } from "path";
+var LOCK = ".stemma/write.lock";
+var JOURNAL = ".stemma/journal.json";
+var STAGING = ".stemma/staging";
+
+class ProjectBusy extends Error {
+}
+
+class StaleInput extends Error {
+}
+var running = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+};
+function withWriteLock(root, work) {
+  const path = safeTarget(root, LOCK);
+  mkdirSync3(dirname2(path), { recursive: true });
+  const take = () => writeFileSync3(path, `${process.pid}
+`, { flag: "wx" });
+  try {
+    take();
+  } catch {
+    const holder = Number(readFileSync3(path, "utf8").trim());
+    if (!Number.isInteger(holder) || holder <= 0 || running(holder))
+      throw new ProjectBusy(LOCK);
+    rmSync3(path, { force: true });
+    take();
+  }
+  try {
+    finishInterrupted(root);
+    return work();
+  } finally {
+    rmSync3(path, { force: true });
+  }
+}
+var writable = (path) => path === "stemma.json" || /^(?:records\/[a-z-]+\/[0-9a-z-]+\.json|manuscript\/[0-9a-z-]+\.md)$/.test(path);
+function move(root, journal) {
+  for (const file of journal.files) {
+    const staged = safeTarget(root, `${STAGING}/${journal.token}/${file}`);
+    if (!existsSync2(staged))
+      continue;
+    const target = safeTarget(root, file);
+    mkdirSync3(dirname2(target), { recursive: true });
+    renameSync3(staged, target);
+  }
+  rmSync3(safeTarget(root, JOURNAL), { force: true });
+  rmSync3(join4(root, STAGING), { recursive: true, force: true });
+}
+function finishInterrupted(root) {
+  const path = safeTarget(root, JOURNAL);
+  if (!existsSync2(path)) {
+    rmSync3(join4(root, STAGING), { recursive: true, force: true });
+    return;
+  }
+  const journal = JSON.parse(readFileSync3(path, "utf8"));
+  if (!/^[0-9a-z]{8,40}$/.test(journal.token) || !Array.isArray(journal.files) || !journal.files.every(writable))
+    throw new UnsafePath(JOURNAL);
+  move(root, journal);
+}
+var writeInterrupted = (root) => existsSync2(join4(root, JOURNAL));
+function writeStaged(root, files, replacing) {
+  const token = randomToken();
+  for (const { path, text } of files) {
+    if (!writable(path))
+      throw new UnsafePath(path);
+    const target = safeTarget(root, path);
+    const before = replacing.get(path);
+    if (before === undefined) {
+      if (existsSync2(target))
+        throw new UnsafePath(`${path} already exists`);
+    } else if (!existsSync2(target) || !readFileSync3(target).equals(before))
+      throw new StaleInput(path);
+    writeProjectFile(root, `${STAGING}/${token}/${path}`, text);
+  }
+  const journal = { token, files: files.map((f) => f.path) };
+  writeProjectFile(root, JOURNAL, `${JSON.stringify(journal)}
+`);
+  move(root, journal);
+}
 
 // packages/workspace/src/index.ts
 function findProject(start) {
-  for (let dir = resolve2(start);; dir = dirname2(dir)) {
-    if (existsSync2(join4(dir, "stemma.json")))
+  for (let dir = resolve2(start);; dir = dirname3(dir)) {
+    if (existsSync3(join5(dir, "stemma.json")))
       return dir;
-    if (dirname2(dir) === dir)
+    if (dirname3(dir) === dir)
       return;
   }
 }
 function sourceFile(root, path) {
-  const full = join4(root, path);
+  const full = join5(root, path);
   try {
     if (!lstatSync3(full).isFile())
       return { path };
-    return { path, bytes: new Uint8Array(readFileSync3(full)) };
+    return { path, bytes: new Uint8Array(readFileSync4(full)) };
   } catch {
     return { path };
   }
@@ -33497,7 +33996,7 @@ function sourceFile(root, path) {
 function listFiles(root, directory) {
   let stat;
   try {
-    stat = lstatSync3(join4(root, directory));
+    stat = lstatSync3(join5(root, directory));
   } catch {
     return [];
   }
@@ -33505,13 +34004,13 @@ function listFiles(root, directory) {
     return [{ path: directory }];
   let names;
   try {
-    names = readdirSync2(join4(root, directory));
+    names = readdirSync2(join5(root, directory));
   } catch {
     return [{ path: directory }];
   }
   return names.filter((name) => !name.startsWith(".")).flatMap((name) => {
     const path = `${directory}/${name}`;
-    const entry = lstatSync3(join4(root, path));
+    const entry = lstatSync3(join5(root, path));
     return entry.isDirectory() ? listFiles(root, path) : [sourceFile(root, path)];
   });
 }
@@ -33536,7 +34035,7 @@ var UNTRACKED_DIRECTORIES = new Set(["build", "node_modules"]);
 function walk(root, directory = "") {
   let entries;
   try {
-    entries = readdirSync2(join4(root, directory), { withFileTypes: true });
+    entries = readdirSync2(join5(root, directory), { withFileTypes: true });
   } catch {
     return [];
   }
@@ -33562,8 +34061,8 @@ var kind = (path) => {
 };
 function readReport(root) {
   const path = "report/report.json";
-  const directory = kind(join4(root, "report"));
-  if (directory === "missing" || !existsSync2(join4(root, path)))
+  const directory = kind(join5(root, "report"));
+  if (directory === "missing" || !existsSync3(join5(root, path)))
     return;
   if (directory !== "directory")
     return { spec: { path }, problem: "report is not a plain directory, so nothing in it is read." };
@@ -33582,7 +34081,7 @@ function readReport(root) {
   if (name.includes("\\") || name.includes("\x00") || /^[A-Za-z]:/.test(name) || parts.some((p) => p === "" || p === "." || p === "..")) {
     return { spec, problem: "The template that report.json names is not a file path inside report/, so it is not read." };
   }
-  const inside = parts.slice(0, -1).every((_, i) => kind(join4(root, "report", ...parts.slice(0, i + 1))) === "directory");
+  const inside = parts.slice(0, -1).every((_, i) => kind(join5(root, "report", ...parts.slice(0, i + 1))) === "directory");
   const template = `report/${name}`;
   return { spec, template: inside ? sourceFile(root, template) : { path: template } };
 }
@@ -33593,9 +34092,9 @@ function readProject(root) {
     sources: listFiles(root, "sources"),
     manuscript: listFiles(root, "manuscript"),
     research: listFiles(root, "research"),
-    binaries: () => repositoryFiles(root).filter((path) => !/^(records|sources)\//.test(path) && isBinary(join4(root, path))).sort()
+    binaries: () => repositoryFiles(root).filter((path) => !/^(records|sources)\//.test(path) && isBinary(join5(root, path))).sort()
   };
-  if (existsSync2(join4(root, "rules.md")))
+  if (existsSync3(join5(root, "rules.md")))
     content.rules = sourceFile(root, "rules.md");
   const report = readReport(root);
   if (report)
@@ -33611,7 +34110,7 @@ var inside = (root, path) => {
 };
 function projectRelative(root, path) {
   const full = resolve2(root, path);
-  const real = existsSync2(full) ? realpathSync2(full) : full;
+  const real = existsSync3(full) ? realpathSync2(full) : full;
   const base = inside(root, full) ? root : realpathSync2(root);
   const target = inside(root, full) ? full : real;
   if (!inside(base, target))
@@ -33622,9 +34121,9 @@ function safeTarget(root, path) {
   const full = resolve2(root, path);
   if (!inside(root, full))
     throw new UnsafePath(path);
-  let parent = dirname2(full);
-  while (!existsSync2(parent))
-    parent = dirname2(parent);
+  let parent = dirname3(full);
+  while (!existsSync3(parent))
+    parent = dirname3(parent);
   if (!inside(realpathSync2(root), realpathSync2(parent)))
     throw new UnsafePath(path);
   try {
@@ -33638,13 +34137,13 @@ function safeTarget(root, path) {
 }
 function writeProjectFile(root, path, text) {
   const full = safeTarget(root, path);
-  mkdirSync3(dirname2(full), { recursive: true });
+  mkdirSync4(dirname3(full), { recursive: true });
   const temporary = `${full}.${randomBytes2(6).toString("hex")}.tmp`;
   try {
-    writeFileSync3(temporary, text, { flag: "wx" });
-    renameSync3(temporary, full);
+    writeFileSync4(temporary, text, { flag: "wx" });
+    renameSync4(temporary, full);
   } finally {
-    rmSync3(temporary, { force: true });
+    rmSync4(temporary, { force: true });
   }
 }
 var BASE32 = "0123456789abcdefghjkmnpqrstvwxyz";
@@ -33660,7 +34159,7 @@ var anyCase = (extension) => [...extension].map((c) => `[${c}${c.toUpperCase()}]
 var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase(e)}`)];
 function addLines(root, path, lines) {
   const full = safeTarget(root, path);
-  const present = existsSync2(full) ? readFileSync3(full, "utf8") : "";
+  const present = existsSync3(full) ? readFileSync4(full, "utf8") : "";
   const have = new Set(present.split(/\r?\n/));
   const missing = lines.filter((line) => !have.has(line));
   if (missing.length === 0)
@@ -33673,7 +34172,7 @@ function addLines(root, path, lines) {
   return true;
 }
 function writeSourceDirectory(root, directory, files) {
-  if (existsSync2(join4(root, directory)))
+  if (existsSync3(join5(root, directory)))
     throw new UnsafePath(`${directory} already exists`);
   const manifest = `${directory}/source.md`;
   for (const file of files.filter((f) => f.path !== manifest))
@@ -33686,13 +34185,13 @@ function writeSourceDirectory(root, directory, files) {
 class AlreadyInitialized extends Error {
 }
 function initProject(root) {
-  if (existsSync2(join4(root, "stemma.json")))
+  if (existsSync3(join5(root, "stemma.json")))
     throw new AlreadyInitialized(root);
-  mkdirSync3(join4(root, "records"), { recursive: true });
-  mkdirSync3(join4(root, "manuscript"), { recursive: true });
+  mkdirSync4(join5(root, "records"), { recursive: true });
+  mkdirSync4(join5(root, "manuscript"), { recursive: true });
   const project_id = randomToken();
   const written = [];
-  if (!existsSync2(join4(root, "rules.md"))) {
+  if (!existsSync3(join5(root, "rules.md"))) {
     writeProjectFile(root, "rules.md", RULES2);
     written.push("rules.md");
   }
@@ -33707,12 +34206,12 @@ function initProject(root) {
 
 // packages/cli/src/context.ts
 import { Database } from "bun:sqlite";
-import { readFileSync as readFileSync4, statSync as statSync3 } from "fs";
+import { readFileSync as readFileSync5, statSync as statSync3 } from "fs";
 import { resolve as resolve3 } from "path";
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.19",
+  version: "0.0.20",
   description: "Create academically rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
@@ -33771,6 +34270,8 @@ function requireProject(options) {
   return root;
 }
 function openCorpus(root) {
+  if (writeInterrupted(root))
+    withWriteLock(root, () => {});
   const corpus = loadCorpus(readProject(root));
   const { state, data } = corpus.settings;
   if (state === "version_unsupported") {
@@ -33802,7 +34303,7 @@ function namedFile(base, file, limit) {
   try {
     const stat = statSync3(path);
     if (stat.isFile() && stat.size <= limit)
-      return new Uint8Array(readFileSync4(path));
+      return new Uint8Array(readFileSync5(path));
   } catch {}
   throw new InvalidInput(`${file} cannot be read, is not a regular file, or is over the size limit.`);
 }
@@ -33817,8 +34318,2698 @@ function reportRecords(options, results, head, extra) {
 }
 var written = (root, paths) => validateFiles(openCorpus(root), new Set(paths));
 
+// packages/cli/src/takeover.ts
+import { statSync as statSync4 } from "fs";
+import { basename as basename2, join as join6, resolve as resolve4 } from "path";
+// packages/intake/src/text.ts
+var PROFILE = "author-date/2";
+var fold2 = (text) => text.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[\u2019\u2018\u02BC\u2032\u00B4`\uFF07]/g, "'").replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-").toLowerCase().replace(/\s+/g, " ").trim();
+var escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+var holdsWords = (text, phrase) => new RegExp(`(?<![\\p{L}\\p{N}])${escape(fold2(phrase))}(?![\\p{L}\\p{N}])`, "u").test(fold2(text));
+var YEAR = String.raw`(?<![\p{L}\p{N}])(?<!\p{N}\.)(?:(?:1\d{3}|20\d{2})[a-z]?(?![\p{L}\p{N}])(?!\.\p{N})|(?:[Nn]\.\s?[Dd]\.|[Ff]orthcoming(?![\p{L}\p{N}])|[Ii]n [Pp]ress(?![\p{L}\p{N}])))`;
+var yearForm = (found, start) => {
+  const numbered = /^(\d{4})([a-z]?)$/.exec(found);
+  const word = fold2(found);
+  return {
+    start,
+    end: start + found.length,
+    year: numbered ? numbered[1] : word.startsWith("n") ? "n.d." : word,
+    suffix: numbered ? numbered[2] : ""
+  };
+};
+var yearForms = (text) => [...text.matchAll(new RegExp(YEAR, "gu"))].map((m) => yearForm(m[0], m.index));
+function yearAt(text, at) {
+  const pattern = new RegExp(YEAR, "yu");
+  pattern.lastIndex = at;
+  const found = pattern.exec(text);
+  return found ? yearForm(found[0], at) : undefined;
+}
+var PARTICLES = new Set("van von de der den du da di del della des la le ten ter zu zur dos das do el al bin ibn af av op y".split(" "));
+var CONNECTORS = new Set(["of", "for", "the", "on"]);
+var MONTHS = new Set("january february march april may june july august september october november december spring summer autumn fall winter".split(" "));
+var SENTENCE_WORDS = new Set(("accordingly according after also although and as because before both but cf compare contra contrary consequently conversely earlier especially even " + "finally first following for from furthermore hence here however if in indeed instead later like likewise moreover nevertheless " + "now on or recently second see similarly since so then there thus though unlike when whereas where while with yet").split(" "));
+var isInitials = (word) => /^(?:\p{Lu}\.-?)+$/u.test(word);
+var isCapitalWord = (word) => /^(?:(?:d['\u2019]|l['\u2019]|al-|el-)(?=\p{Lu}))?[\p{Lu}\p{Lt}\p{Lo}][\p{L}\p{M}'\u2019\u2010\u2011-]*$/u.test(word) || word === "St.";
+var isParticle = (word) => PARTICLES.has(word);
+var isConnector = (word) => CONNECTORS.has(word);
+function isName(name) {
+  const words = name.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || !isCapitalWord(words.at(-1)))
+    return false;
+  return words.every((w, i) => isCapitalWord(w) || isInitials(w) || isParticle(w) || i > 0 && isConnector(w));
+}
+var words2 = (text) => text.split(/\s+/).filter(Boolean);
+// packages/intake/src/lists.ts
+var REPEATED_AUTHOR = /^\s*(?:[\u2014\u2015\u2E3A\u2E3B]|(?:[-\u2010\u2011\u2013_]\s?){2,})/;
+var OPENING_QUOTE = /["\u201C\u2018\u00AB\u201E]|(?<=[\s,.])'/u;
+var SUFFIX_NAME = /^(?:Jr|Sr|II|III|IV)\.?$/;
+var withoutEditorMarks = (text) => text.replace(/\s*[([](?:[Ee]ds?\.?|[Ee]ditors?|Hrsg\.?)[)\]]/g, "").replace(/,\s*(?:eds?|editors?|Hrsg)\b\.?(?=\s*(?:[,.(:"\u201C\u2018']|\d|$))/g, "").replace(/(?<=[\p{L}.])\s+eds?\.(?=\s*(?:[,(:"\u201C\u2018']|\d|$))/gu, "");
+var BARE_INITIALS = /^(?:\p{Lu}\.?-?){1,3}$/u;
+var initialsOnly = (given) => {
+  const parts = words2(given);
+  return parts.length > 0 && parts.every((w) => BARE_INITIALS.test(w));
+};
+function isGiven(given) {
+  const parts = words2(given);
+  while (parts.length > 1 && isParticle(parts.at(-1)))
+    parts.pop();
+  if (parts.length === 0 || parts.length > 4)
+    return false;
+  if (initialsOnly(parts.join(" ")))
+    return true;
+  const firstInitial = parts.findIndex((w) => isInitials(w));
+  const full = firstInitial < 0 ? parts : parts.slice(0, firstInitial);
+  const rest = firstInitial < 0 ? [] : parts.slice(firstInitial);
+  return full.length > 0 && full.length <= 3 && full.every(isCapitalWord) && rest.every(isInitials);
+}
+var isFamily = (family) => {
+  const parts = words2(family);
+  return isName(family) && parts.length <= 5 && !parts.some((w) => isInitials(w) || parts.length > 1 && /^\p{Lu}{1,3}$/u.test(w)) && !SENTENCE_WORDS.has(fold2(parts[0]));
+};
+var initialsThenGiven = (given) => {
+  const parts = words2(given);
+  const last = parts.at(-1) ?? "";
+  return parts.length > 1 && parts.slice(0, -1).every(isInitials) && isCapitalWord(last) && !SENTENCE_WORDS.has(fold2(last));
+};
+var JOINERS = new Set("and with und et plus och og in the of for on".split(" "));
+function longerForms(parts, from) {
+  const forms = [];
+  for (let at = from - 1;at > 0 && !BARE_INITIALS.test(parts[at]); at--)
+    forms.push(parts.slice(at).join(" "));
+  return forms;
+}
+function naturalOrder(segment) {
+  const parts = words2(segment);
+  let from = parts.length - 1;
+  if (from < 1 || !isCapitalWord(parts[from]))
+    return;
+  while (from > 0 && isParticle(parts[from - 1]))
+    from--;
+  const given = parts.slice(0, from);
+  if (given.length === 0)
+    return;
+  const family = parts.slice(from).join(" ");
+  const longer = longerForms(parts, from);
+  if (isGiven(given.join(" ")))
+    return { family, initials: given.some(isInitials), longer };
+  if (!initialsThenGiven(given.join(" ")) || JOINERS.has(fold2(given.at(-1))) || /^y\s/.test(family))
+    return;
+  return { family, initials: false, longer };
+}
+var EXPANSION_WORDS = new Set(["in", "at", "to"]);
+function wholeName(text, expansion = false) {
+  const parts = words2(text);
+  if (parts.length === 0 || parts.length > 14 || parts.some(isInitials))
+    return false;
+  if (SENTENCE_WORDS.has(fold2(parts[0])) || !isCapitalWord(parts.at(-1)) && !isParticle(parts[0]))
+    return false;
+  return parts.every((w, i) => isCapitalWord(w) || isParticle(w) || i > 0 && (isConnector(w) || w === "and" || w === "&") || expansion && i > 0 && i < parts.length - 1 && EXPANSION_WORDS.has(w));
+}
+function citableGiven(given) {
+  const parts = words2(given);
+  const writtenOut = (all) => all.some((w) => !BARE_INITIALS.test(w));
+  if (isParticle(parts.at(-1)) || !writtenOut(parts))
+    return [];
+  let end = parts.length;
+  while (end > 0 && isInitials(parts[end - 1]))
+    end--;
+  const short = parts.slice(0, end);
+  return end < parts.length && writtenOut(short) ? [parts.join(" "), short.join(" ")] : [parts.join(" ")];
+}
+var ABBREVIATED = /^(\p{Lu}[\p{Lu}&.-]*\p{Lu}\.?)\s+\(([^()]+)\)$/u;
+var CUT_SHORT = /,?\s*(?<![\p{L}])(?:et al\.?|and others)$/u;
+function parseAuthors(text, beforeYear = false) {
+  let rest = text.trim();
+  const cutShort = CUT_SHORT.test(rest);
+  if (cutShort)
+    rest = rest.replace(CUT_SHORT, "");
+  if (/(?<![\p{L}])(?:with|et al)(?![\p{L}])/u.test(rest))
+    return;
+  const [, short, full] = ABBREVIATED.exec(rest) ?? [];
+  if (short && full && words2(full).length > 1 && wholeName(full, true)) {
+    return { authors: [short], whole: true, alias: words2(full).join(" "), cutShort };
+  }
+  if (!rest.includes(",") && !words2(rest).some(isInitials)) {
+    return wholeName(rest) ? { authors: [words2(rest).join(" ")], whole: true, cutShort } : undefined;
+  }
+  const split = rest.split(/(\s*,\s*(?:(?:and\s+|&\s*))?|\s+(?:and\s+|&\s*))/);
+  const segments = split.filter((_, i) => i % 2 === 0).map((s) => s.trim());
+  const separators = split.filter((_, i) => i % 2 === 1);
+  const joins = (separator) => /and|&/.test(separator ?? "");
+  const [family, given] = segments;
+  const givenReads = (g) => isGiven(g) || beforeYear && initialsThenGiven(g) && (separators[1]?.includes(",") ?? true);
+  if (!family || !given || joins(separators[0]) || !isFamily(family) || !givenReads(given))
+    return;
+  const authors = [family];
+  const longer = {};
+  for (let i = 2;i < segments.length; i++) {
+    const segment = segments[i];
+    if (SUFFIX_NAME.test(segment))
+      continue;
+    const next = segments[i + 1];
+    if (next !== undefined && !joins(separators[i]) && initialsOnly(next) && isFamily(segment)) {
+      authors.push(segment);
+      i++;
+      continue;
+    }
+    const natural = naturalOrder(segment);
+    if (!natural || !(natural.initials || beforeYear && cutShort || separators.slice(i - 1).some(joins)))
+      return;
+    if (natural.longer.length > 0)
+      longer[authors.length] = natural.longer;
+    authors.push(natural.family);
+  }
+  const firstGiven = citableGiven(given);
+  return {
+    authors,
+    whole: false,
+    cutShort,
+    ...Object.keys(longer).length > 0 ? { longer } : {},
+    ...firstGiven.length > 0 ? { firstGiven } : {}
+  };
+}
+function authorsBefore(text) {
+  let before = withoutEditorMarks(text).replace(/[\s([,:;]+$/u, "");
+  const last = words2(before).at(-1) ?? "";
+  if (last.endsWith(".") && !isInitials(last) && !/(?:et al|Jr|Sr)\.$/.test(before))
+    before = before.slice(0, -1);
+  return parseAuthors(before, true);
+}
+var rangeFollows = (text, year) => /^\s*[-\u2010\u2011\u2013\u2014/]\s*(?:\d|present)/.test(text.slice(year.end));
+function yearAfterAuthors(text) {
+  const year = yearForms(text)[0];
+  if (!year || year.start === 0 || rangeFollows(text, year))
+    return;
+  const authors = authorsBefore(text.slice(0, year.start));
+  return authors ? { status: "read", ...authors, year: year.year, suffix: year.suffix, layout: "after_authors" } : undefined;
+}
+var ANOTHER_AUTHOR = /^[\s.,;:/\u2026\u2010\u2011\u2012\u2013\u2014([-]*(?:(?:and|with|in collaboration|und|u|et|y|e|en|och|og|plus)(?![\p{L}\u2010-])|[&+|\u00B7]|\p{Lu}[\p{L}'\u2019\u2010\u2011-]+,\s*\p{Lu}\.|(?:\p{Lu}\.[\s-]*)+(?:\p{Lu}[\p{L}'\u2019\u2010\u2011-]+\s+)?\p{Lu}[\p{L}'\u2019\u2010\u2011-]+\s*[,.;)])/iu;
+function leadingAuthors(text) {
+  const quote = OPENING_QUOTE.exec(text)?.index ?? text.length;
+  let stop = text.length;
+  for (const m of text.matchAll(/[^\s,]+?\.(?=\s|$|["\u201C\u2018'(])/gu)) {
+    const word = m[0];
+    if (isInitials(word) || /^(?:St|Jr|Sr|al)\.$/.test(word))
+      continue;
+    stop = m.index + word.length - 1;
+    break;
+  }
+  const limit = Math.min(quote, stop);
+  const head = text.slice(0, limit);
+  const done = (found, end) => {
+    if (!found || ANOTHER_AUTHOR.test(text.slice(end)))
+      return;
+    return { authors: found, end };
+  };
+  const cuts = new Set([limit]);
+  for (const m of head.matchAll(/,/g))
+    cuts.add(m.index);
+  for (const m of head.matchAll(/(?<![\p{L}])\p{Lu}\.(?=\s+(?![\s&]|and\s|\p{Lu}\.))/gu))
+    cuts.add(m.index + m[0].length);
+  const readable = [...cuts].sort((a, b) => b - a);
+  for (const cut of readable) {
+    const found = parseAuthors(head.slice(0, cut).replace(/[\s,;:(]+$/u, ""));
+    if (!found)
+      continue;
+    if (cut === limit)
+      return done(found, cut);
+    const after = head.slice(cut);
+    if (after.startsWith(",")) {
+      if (found.whole && !(cut === head.trimEnd().length - 1 && quote < stop))
+        return;
+      const segment = after.slice(1).trim();
+      const first = segment.split(",")[0].trim();
+      if (/(?<![\p{L}])(?:and|with)(?![\p{L}])|&/u.test(segment) || words2(first).some(isInitials) || naturalOrder(first))
+        return;
+      if (isFamily(first) && initialsOnly(segment.split(",")[1]?.trim() ?? ""))
+        return;
+      return done(found, cut);
+    }
+    if (!/^\s+(?!\p{Lu}\.)[\p{L}\p{N}]/u.test(after) && !(cut + after.trimEnd().length === quote && /^\s+$/.test(after)))
+      return;
+    if (!/(?<![\p{L}])\p{Lu}\.$/u.test(head.slice(0, cut)))
+      return;
+    return done(found, cut);
+  }
+  return;
+}
+var MONTH2 = [...MONTHS].join("|");
+var BEFORE_END_YEAR = new RegExp(String.raw`[,:;.(\[]\s*(?:\d{1,2}\s+)?(?:(?:${MONTH2})\s+(?:\d{1,2},\s*)?)?$`, "i");
+var AFTER_END_YEAR = /^(?:[\s.,;:()[\]\-\u2010\u2011\u2013\u2014]|\d+(?:ff?(?!\p{L}))?|(?:pp?|vols?|nos?)\.|(?<![\p{L}])[ivxlc]+(?![\p{L}]))*$/iu;
+function yearNearEnd(text) {
+  const trimmed = text.replace(/[[(]?\s*(?<![\p{L}])(?:last )?(?:accessed|retrieved)(?![\p{L}]).*$/isu, "").replace(/(?:https?:\/\/|www\.|doi:\s*|(?<![\d.])10\.\d{4,}\/)\S+/giu, "");
+  const forms = yearForms(trimmed);
+  if (forms.length === 0)
+    return { status: "unread", why: "no_year" };
+  const years = forms.filter((y, i) => {
+    const before = trimmed.slice(0, y.start);
+    if (/(?<![\p{L}])pp?\.\s*$/u.test(before) || /\d\s*[-\u2010\u2011\u2013\u2014/]\s*$/.test(before) || rangeFollows(trimmed, y))
+      return false;
+    return !(i > 0 && /:\s*$/.test(before) && /^\)?\s*:/.test(trimmed.slice(forms[i - 1].end)));
+  });
+  const found = leadingAuthors(withoutEditorMarks(trimmed));
+  if (!found)
+    return { status: "unread", why: "authors" };
+  const year = years.at(-1);
+  if (!year || !BEFORE_END_YEAR.test(trimmed.slice(0, year.start)) || !AFTER_END_YEAR.test(trimmed.slice(year.end))) {
+    return { status: "unread", why: "year_place" };
+  }
+  return { status: "read", ...found.authors, year: year.year, suffix: year.suffix, layout: "near_end" };
+}
+function holdsAnotherEntry(text) {
+  for (const m of text.matchAll(/(?:\n\s*|[.)\d]\s+)(?=\p{Lu}[^,.\n]{1,40},\s)/gu)) {
+    if (!m[0].includes(`
+`) && /(?<![\p{L}])\p{Lu}\.$/u.test(text.slice(0, m.index + 1)))
+      continue;
+    const rest = text.slice(m.index + m[0].length);
+    const reading = yearAfterAuthors(rest);
+    if (reading?.status === "read" && !reading.whole && /^[^,]+,\s*(?:\p{Lu}\.|\p{Lu}\p{Ll})/u.test(rest))
+      return true;
+  }
+  return false;
+}
+function readEntry(text) {
+  const line = text.trim();
+  if (REPEATED_AUTHOR.test(line))
+    return { status: "unread", why: "repeated_author" };
+  if (holdsAnotherEntry(line))
+    return { status: "unread", why: "several_entries" };
+  const flat = line.replace(/\s+/g, " ");
+  return yearAfterAuthors(flat) ?? yearNearEnd(flat);
+}
+function continues(text) {
+  const line = text.trim();
+  if (REPEATED_AUTHOR.test(line))
+    return false;
+  if (/^[^\p{L}]/u.test(line))
+    return true;
+  const parts = words2(line.split(/[,.;:]/)[0]);
+  if (!/^\p{Ll}/u.test(line) || /^(?:d['\u2019]|al-|el-)\p{Lu}/u.test(line))
+    return false;
+  const name = parts.findIndex((w) => !isParticle(w));
+  return !(name > 0 && isCapitalWord(parts[name]));
+}
+var addsToEntry = (text) => {
+  const plain = text.replace(/(?:https?:\/\/|www\.|doi:\s*)\S+/giu, "");
+  return yearForms(plain).length > 0 || /(?<![\p{L}])\p{Lu}\./u.test(plain);
+};
+var BRACKETED_NOTE = /\[(?!\s*(?:(?:last\s+)?accessed|retrieved)(?!\p{L}))[^[\]]*\p{L}[^[\]]*\]/iu;
+var isStart = (text) => /^(?:references|bibliography)$/i.test(text.trim());
+function readReferenceLists(document) {
+  const { paragraphs } = document;
+  const lists = [];
+  let open;
+  const close = (end) => {
+    if (open)
+      open.list.end = end;
+    open = undefined;
+  };
+  for (const [index, paragraph] of paragraphs.entries()) {
+    if (paragraph.location !== "body")
+      continue;
+    if (isStart(paragraph.text)) {
+      close(index);
+      const list = {
+        file: document.file,
+        start: index,
+        end: paragraphs.length,
+        title: paragraph.text.trim(),
+        serves: { from: 0, to: paragraphs.length },
+        entries: [],
+        subheadings: []
+      };
+      lists.push(list);
+      open = { list, level: paragraph.headingLevel };
+      continue;
+    }
+    if (!open)
+      continue;
+    const level = paragraph.headingLevel;
+    if (level !== undefined) {
+      if (open.level === undefined || level <= open.level)
+        close(index);
+      else
+        open.list.subheadings.push(index);
+      continue;
+    }
+    if (paragraph.text.trim() === "")
+      continue;
+    const reading = readEntry(paragraph.text);
+    const previous = open.list.entries.at(-1);
+    const flags = [];
+    if (paragraph.text.trim().includes(`
+`))
+      flags.push("line_break");
+    if (reading.status === "unread" && reading.why === "several_entries")
+      flags.push("several_entries");
+    if (reading.status === "unread" && previous && continues(paragraph.text))
+      flags.push("continuation");
+    if (BRACKETED_NOTE.test(paragraph.text))
+      flags.push("bracketed_note");
+    if (reading.status === "read" && Object.values(reading.longer ?? {}).some((forms) => forms.length > 1))
+      flags.push("long_surname_form");
+    let couldBe = paragraph.text;
+    if (flags.includes("continuation") && addsToEntry(paragraph.text))
+      couldBe = `${previous.asFound} ${paragraph.text}`;
+    if (reading.status === "unread" && reading.why === "repeated_author") {
+      const named = open.list.entries.findLast((e) => !REPEATED_AUTHOR.test(e.asFound));
+      if (named)
+        couldBe = `${named.asFound} ${paragraph.text}`;
+    }
+    open.list.entries.push({ ...reading, paragraph: index, asFound: paragraph.text, flags, couldBe });
+  }
+  if (lists.length > 1) {
+    let from = 0;
+    for (const list of lists) {
+      list.serves = { from, to: list.start };
+      from = list.end;
+    }
+  }
+  return lists;
+}
+// packages/intake/src/match.ts
+var UNLINKED_REASONS = ["in_table", "year_range", "no_author_form", "mixed_parts", "unrecognized_form"];
+var UNRESOLVED_REASONS = ["no_list", "several_entries", "unread_entry", "no_entry"];
+function pairs(text) {
+  const stack = [];
+  const found = [];
+  const alone = [];
+  for (let i = 0;i < text.length; i++) {
+    if (text[i] === "(")
+      stack.push({ start: i, inner: [] });
+    else if (text[i] === ")") {
+      const open = stack.pop();
+      if (!open) {
+        alone.push(i);
+        continue;
+      }
+      let own = "";
+      let at = open.start + 1;
+      for (const inner of open.inner) {
+        own += `${text.slice(at, inner.start)} \xB7 `;
+        at = inner.end;
+      }
+      const pair = { start: open.start, end: i + 1, nested: open.inner.length > 0, own: own + text.slice(at, i) };
+      found.push(pair);
+      stack.at(-1)?.inner.push(pair);
+    }
+  }
+  alone.push(...stack.map((s) => s.start));
+  const outside = found.reduce((t, p) => t.slice(0, p.start) + " ".repeat(p.end - p.start) + t.slice(p.end), text);
+  return {
+    pairs: found.filter((p) => yearForms(p.own).length > 0).sort((a, b) => a.start - b.start),
+    unpaired: alone.filter((i) => yearForms(outside.slice(i + 1)).length > 0).sort((a, b) => a - b)
+  };
+}
+function withoutMarkers(part) {
+  let body = part;
+  for (;; ) {
+    const found = /(?<=[^\s,])(?:\s*,)?\s+\[([^[\]]*)\]\s*$/.exec(body);
+    if (!found || !/\p{L}/u.test(found[1]) || yearForms(found[1]).length > 0)
+      break;
+    body = body.slice(0, found.index);
+  }
+  return body === part ? { body } : { body, marker: part.slice(body.length).trim() };
+}
+var splitParts = (content) => content.split(/;(?![^[\]]*\])/);
+var PAGE2 = String.raw`(?:\d+(?:ff?\.?(?![\p{L}]))?|[ivxlc]+)(?![\p{L}\p{N}])`;
+var RANGE = String.raw`${PAGE2}(?:\s*[-\u2010\u2011\u2013]\s*${PAGE2})?`;
+function pageList(text, at) {
+  const first = new RegExp(RANGE, "yu");
+  first.lastIndex = at;
+  if (!first.test(text))
+    return;
+  let end = first.lastIndex;
+  for (;; ) {
+    const comma = /\s*,\s*/y;
+    comma.lastIndex = end;
+    if (!comma.test(text) || yearAt(text, comma.lastIndex))
+      break;
+    const next = new RegExp(RANGE, "yu");
+    next.lastIndex = comma.lastIndex;
+    if (!next.test(text))
+      break;
+    end = next.lastIndex;
+  }
+  return { printed: text.slice(at, end), end };
+}
+function locatorAt(text, at) {
+  const marked = /\s*(?::\s*(?:pp?\.\s*)?|,?\s*(?<![\p{L}])pp?\.\s*)/uy;
+  marked.lastIndex = at;
+  if (marked.test(text))
+    return pageList(text, marked.lastIndex);
+  const comma = /\s*,\s*/y;
+  comma.lastIndex = at;
+  if (!comma.test(text) || yearAt(text, comma.lastIndex))
+    return;
+  return pageList(text, comma.lastIndex);
+}
+var RANGE_END = /^\s*[-\u2010\u2011\u2013\u2014/]\s*(?:\d|present)/;
+function yearItems(text, at) {
+  const items = [];
+  for (let year = yearAt(text, at);year; ) {
+    if (RANGE_END.test(text.slice(year.end)))
+      return;
+    const locator = locatorAt(text, year.end);
+    items.push({ year: year.year, suffix: year.suffix, ...locator ? { locator: locator.printed } : {} });
+    const end = locator?.end ?? year.end;
+    if (/^\s*$/.test(text.slice(end)))
+      return items;
+    const comma = /\s*,\s*/y;
+    comma.lastIndex = end;
+    year = comma.test(text) ? yearAt(text, comma.lastIndex) : undefined;
+  }
+  return;
+}
+var SERIES = /(\s*,\s*(?:(?:and\s+|&\s*))?|\s+(?:and\s+|&\s*))/;
+function series(whole, etAl) {
+  const split = whole.split(SERIES);
+  const names = split.filter((_, i) => i % 2 === 0).map((s) => s.trim());
+  const joins = split.filter((_, i) => i % 2 === 1).map((s) => /and|&/.test(s));
+  if (!names.every(isName))
+    return;
+  const ordered = joins.every((joined, i) => i === joins.length - 1 ? joined || etAl : !joined);
+  return ordered ? names : undefined;
+}
+var ET_AL = /,?\s+et al\.?$/;
+function namesInBrackets(text, known) {
+  const etAl = ET_AL.test(text);
+  const whole = words2(text.replace(ET_AL, "")).join(" ");
+  if (!whole)
+    return;
+  let names = series(whole, etAl);
+  if (!names && !(known.wholes.has(fold2(whole)) && !etAl))
+    return;
+  const first = words2(names?.[0] ?? whole);
+  if (SENTENCE_WORDS.has(fold2(first[0])))
+    return;
+  if (names?.some((n) => MONTHS.has(fold2(n)) && !known.families.has(fold2(n))))
+    names = undefined;
+  if (!names && !known.wholes.has(fold2(whole)))
+    return;
+  return { names, whole, etAl };
+}
+var LEAD_IN = /^(see also|see|cf\.|based on)\s+/i;
+function readPart(typed, known) {
+  const { body, marker } = withoutMarkers(typed);
+  const part = readCitation(body, known);
+  if (marker && part.read !== "not_citation")
+    part.items.push({ ...part.items.pop(), marker });
+  return part;
+}
+function readCitation(raw, known) {
+  const text = raw.replace(/\s+/g, " ").trim();
+  const only = yearItems(text, 0);
+  if (only)
+    return { read: "years_only", items: only };
+  const lead = LEAD_IN.exec(text);
+  const rest = lead ? text.slice(lead[0].length) : text;
+  const year = yearForms(rest)[0];
+  if (!year || year.start === 0)
+    return { read: "not_citation" };
+  const before = rest.slice(0, year.start);
+  if (!/[\s,]$/.test(before))
+    return { read: "not_citation" };
+  const cited = namesInBrackets(before.replace(/\s*,?\s*$/, ""), known);
+  const items = cited ? yearItems(rest, year.start) : undefined;
+  if (!cited || !items)
+    return { read: "not_citation" };
+  return { read: "citation", cited, ...lead ? { prefix: lead[1] } : {}, items };
+}
+var ERA = /(?<![\p{L}])(?:BCE|CE|BC|AD)(?![\p{L}])/gu;
+var isDateRange = (parts) => parts.some((p) => yearForms(p).some((y) => /^\d/.test(y.year) && RANGE_END.test(p.slice(y.end)) && !/(?::|(?<![\p{L}])pp?\.)\s*$/u.test(p.slice(0, y.start)))) && parts.every((p) => !/(?<![\p{L}])\p{Lu}/u.test(p.replace(ERA, "")));
+function namesBefore(text, known) {
+  const tokens = text.slice(-400).trimEnd().match(/,|[^\s,]+/g) ?? [];
+  const last = tokens.pop();
+  if (last !== undefined)
+    tokens.push(last.replace(/(?<=.)['\u2019]s$|(?<=s)['\u2019]$/u, ""));
+  let at = tokens.length - 1;
+  let etAl = false;
+  if (/^al\.?$/.test(tokens[at] ?? "") && tokens[at - 1] === "et") {
+    etAl = true;
+    at -= 2;
+    if (tokens[at] === ",")
+      at--;
+  }
+  const names = [[]];
+  const joins = [];
+  let joinedByAnd = false;
+  for (;at >= 0; at--) {
+    const token = tokens[at];
+    const bare = token.replace(/^["'\u201C\u2018\u00AB\u201E([{]+/u, "");
+    if (token === "and" || token === "&") {
+      if (names.at(-1).length === 0)
+        break;
+      joins.push(token);
+      names.push([]);
+      joinedByAnd = true;
+    } else if (token === ",") {
+      if (names.at(-1).length === 0 && joins.at(-1) !== undefined && !joins.at(-1).startsWith(",")) {
+        joins.push(`, ${joins.pop()}`);
+      } else if ((joinedByAnd || etAl) && names.at(-1).length > 0) {
+        const earlier = tokens[at - 1] ?? "";
+        if (SENTENCE_WORDS.has(fold2(earlier)))
+          break;
+        joins.push(",");
+        names.push([]);
+      } else
+        break;
+    } else if (isCapitalWord(bare) || isInitials(bare) || isParticle(bare) || isConnector(bare)) {
+      names.at(-1).unshift(bare);
+      if (bare !== token)
+        break;
+    } else
+      break;
+  }
+  if (names.at(-1).length === 0) {
+    names.pop();
+    joins.pop();
+  }
+  const first = names.at(-1);
+  if (!first)
+    return;
+  while (first.length > 0 && (isConnector(first[0]) || first.length > 1 && SENTENCE_WORDS.has(fold2(first[0]))))
+    first.shift();
+  if (first.length === 0 || first.length === 1 && SENTENCE_WORDS.has(fold2(first[0]))) {
+    names.pop();
+    joins.pop();
+  }
+  if (names.length === 0)
+    return;
+  const ordered = names.reverse().map((n) => n.join(" "));
+  if (!ordered.every(isName) && !known.wholes.has(fold2(ordered.join(" "))))
+    return;
+  joins.reverse();
+  const whole = ordered.reduce((all, name, i) => {
+    const join = joins[i - 1];
+    return i === 0 ? name : `${all}${join.startsWith(",") ? `${join} ` : ` ${join} `}${name}`;
+  }, "");
+  return { names: series(whole, etAl), whole, etAl };
+}
+var withGiven = (entry) => (entry.whole ? [] : entry.firstGiven ?? []).map((given) => `${given} ${entry.authors[0]}`);
+var anyKnown = (cited, known) => known.given.has(fold2(cited.whole)) || [cited.whole, ...cited.whole.split(SERIES).filter((_, i) => i % 2 === 0)].some((n) => known.families.has(fold2(n)) || known.families.has(fold2(words2(n).at(-1) ?? "")));
+var wholeNames = (entry) => [entry.authors[0], ...entry.alias ? [entry.alias] : []];
+var forms = (entry, position) => [entry.authors[position], ...entry.longer?.[position] ?? []];
+var namesFirst = (entry, names) => names.every((name, i) => i < entry.authors.length && forms(entry, i).some((form) => fold2(form) === fold2(name)));
+function matches(entry, cited, year, suffix) {
+  if (entry.status !== "read" || entry.year !== year || entry.suffix !== suffix)
+    return false;
+  const { names } = cited;
+  if (cited.etAl) {
+    if (!names)
+      return false;
+    const enough = entry.cutShort ? entry.authors.length >= names.length : entry.authors.length > names.length;
+    return !entry.whole && enough && namesFirst(entry, names);
+  }
+  if (entry.cutShort)
+    return false;
+  if (entry.whole && wholeNames(entry).some((n) => fold2(n) === fold2(cited.whole)))
+    return true;
+  return names !== undefined && entry.authors.length === names.length && namesFirst(entry, names);
+}
+var byFamily = (cited, entry) => ({ names: [entry.authors[0]], whole: entry.authors[0], etAl: cited.etAl });
+var matchesByGiven = (entry, cited, year, suffix) => entry.status === "read" && cited.names?.length === 1 && withGiven(entry).some((name) => fold2(name) === fold2(cited.whole)) && matches(entry, byFamily(cited, entry), year, suffix);
+function couldFit(entry, cited, year, suffix) {
+  const first = cited.names?.[0] ?? cited.whole;
+  if (entry.status === "read") {
+    return entry.whole && entry.year === year && entry.suffix === suffix && wholeNames(entry).some((n) => holdsWords(n, first));
+  }
+  if (!holdsWords(entry.couldBe, first))
+    return false;
+  return /^\d/.test(year) ? new RegExp(`(?<![\\p{N}])${year}(?![\\p{N}])`, "u").test(entry.couldBe) : yearForms(entry.couldBe).some((y) => y.year === year);
+}
+var reference = (list, entry) => ({ file: list.file, paragraph: entry.paragraph, asFound: entry.asFound });
+function link(cited, narrative, item, own, lists) {
+  const { year, suffix } = item;
+  const named = (e) => matches(e, cited, year, suffix) || narrative && matchesByGiven(e, cited, year, suffix);
+  const families = narrative ? (own?.entries.filter((e) => matchesByGiven(e, cited, year, suffix)) ?? []).map((e) => byFamily(cited, e)) : [];
+  const fits = own?.entries.filter((e) => named(e) || families.some((f) => matches(e, f, year, suffix))) ?? [];
+  const could = own?.entries.filter((e) => !fits.includes(e) && [cited, ...families].some((f) => couldFit(e, f, year, suffix))) ?? [];
+  const candidates = [
+    ...fits.map((e) => ({ ...reference(own, e), why: "matches" })),
+    ...could.map((e) => ({ ...reference(own, e), why: "could_fit" })),
+    ...lists.filter((l) => l !== own).flatMap((l) => l.entries.filter(named).map((e) => ({ ...reference(l, e), why: "other_list" })))
+  ];
+  if (own && fits.length === 1 && could.length === 0)
+    return { state: "linked", entry: reference(own, fits[0]), candidates };
+  const reason = !own ? "no_list" : fits.length > 1 ? "several_entries" : could.length > 0 ? "unread_entry" : "no_entry";
+  return { state: "unresolved", reason, candidates };
+}
+function readBracket(text, pair, location, known) {
+  const raw = splitParts(pair.nested ? pair.own : text.slice(pair.start + 1, pair.end - 1));
+  const parts = raw.map((part) => readPart(part, known));
+  const yearsOnly = parts.every((p) => p.read === "years_only");
+  const before = text.slice(0, pair.start);
+  const narrative = yearsOnly && !pair.nested ? namesBefore(before, known) : undefined;
+  const readable = narrative !== undefined && (narrative.etAl || anyKnown(narrative, known));
+  const readings = parts.map((p, i) => ({ text: raw[i].trim(), read: p.read }));
+  const unlinked = (reason) => ({
+    reason,
+    parts: readings,
+    possibleNarrative: reason === "no_author_form" && /(?<![\p{L}])\p{Lu}[\p{L}\p{M}'\u2019-]*[.,]?["'\u201D\u2019]?\s*$/u.test(before)
+  });
+  if (location === "table")
+    return unlinked("in_table");
+  if (isDateRange(raw.map((p) => withoutMarkers(p).body)))
+    return unlinked("year_range");
+  if (yearsOnly) {
+    if (pair.nested)
+      return unlinked("unrecognized_form");
+    if (!readable)
+      return unlinked("no_author_form");
+    return { cited: parts.map((p) => ({ cited: narrative, narrative: true, items: p.items })) };
+  }
+  if (!pair.nested && parts.every((p) => p.read === "citation")) {
+    return {
+      cited: parts.map((p) => ({ cited: p.cited, ...p.prefix ? { prefix: p.prefix } : {}, narrative: false, items: p.items }))
+    };
+  }
+  return unlinked(!pair.nested && parts.some((p) => p.read === "citation") ? "mixed_parts" : "unrecognized_form");
+}
+function checkAccount(result, examined) {
+  const { counts, brackets } = result;
+  const places = new Set(brackets.map((b) => JSON.stringify([b.file, b.paragraph, b.start])));
+  const byReason = Object.values(counts.unlinkedByReason).reduce((a, b) => a + b, 0);
+  if (counts.linked + counts.unresolved + counts.unlinked !== examined || counts.examined !== examined || places.size !== examined || byReason !== counts.unlinked) {
+    throw new Error(`the author-date account does not add up: ${examined} bracketed years examined, ` + `${counts.linked} linked, ${counts.unresolved} unresolved, ${counts.unlinked} left unlinked`);
+  }
+}
+function matchAuthorDate(documents) {
+  if (new Set(documents.map((d) => d.file)).size !== documents.length)
+    throw new Error("two documents have the same file name");
+  const lists = documents.flatMap(readReferenceLists);
+  const known = { families: new Set, wholes: new Set, given: new Set };
+  for (const entry of lists.flatMap((l) => l.entries)) {
+    if (entry.status !== "read")
+      continue;
+    for (const position of entry.authors.keys()) {
+      for (const name of forms(entry, position))
+        known.families.add(fold2(name));
+    }
+    for (const name of withGiven(entry))
+      known.given.add(fold2(name));
+    if (entry.whole) {
+      for (const name of wholeNames(entry)) {
+        known.families.add(fold2(name));
+        known.wholes.add(fold2(name));
+      }
+    }
+  }
+  const brackets = [];
+  const unpaired = [];
+  let examined = 0;
+  for (const document of documents) {
+    const own = lists.filter((l) => l.file === document.file);
+    for (const [index, paragraph] of document.paragraphs.entries()) {
+      const { text, location } = paragraph;
+      if (location === "body" && own.some((l) => index >= l.start && index < l.end && (index === l.start || !l.subheadings.includes(index))))
+        continue;
+      const serving = own.find((l) => index >= l.serves.from && index < l.serves.to);
+      const found = pairs(text);
+      unpaired.push(...found.unpaired.map((at) => ({ file: document.file, paragraph: index, start: at, end: at + 1, location })));
+      for (const pair of found.pairs) {
+        examined++;
+        const place = { file: document.file, paragraph: index, start: pair.start, end: pair.end, location, text: text.slice(pair.start, pair.end) };
+        const reading = readBracket(text, pair, location, known);
+        if ("reason" in reading) {
+          brackets.push({ ...place, state: "unlinked", ...reading });
+          continue;
+        }
+        const items = reading.cited.flatMap((part, n) => part.items.map((item) => ({
+          ...part.cited,
+          ...item,
+          part: n,
+          narrative: part.narrative,
+          ...part.prefix ? { prefix: part.prefix } : {},
+          ...link(part.cited, part.narrative, item, serving, lists)
+        })));
+        brackets.push({ ...place, state: items.every((i) => i.state === "linked") ? "linked" : "unresolved", items });
+      }
+    }
+  }
+  const items = brackets.flatMap((b) => b.state === "unlinked" ? [] : b.items);
+  const count = (all, when) => all.filter(when).length;
+  const result = {
+    profile: PROFILE,
+    lists,
+    files: documents.map((d) => ({ file: d.file, lists: count(lists, (l) => l.file === d.file) })),
+    brackets,
+    unpaired,
+    counts: {
+      examined,
+      linked: count(brackets, (b) => b.state === "linked"),
+      unresolved: count(brackets, (b) => b.state === "unresolved"),
+      unlinked: count(brackets, (b) => b.state === "unlinked"),
+      unlinkedByReason: Object.fromEntries(UNLINKED_REASONS.map((r) => [r, count(brackets, (b) => b.state === "unlinked" && b.reason === r)])),
+      items: {
+        linked: count(items, (i) => i.state === "linked"),
+        unresolved: count(items, (i) => i.state === "unresolved"),
+        unresolvedByReason: Object.fromEntries(UNRESOLVED_REASONS.map((r) => [r, count(items, (i) => i.state === "unresolved" && i.reason === r)]))
+      }
+    }
+  };
+  checkAccount(result, examined);
+  return result;
+}
+// packages/intake/src/word-reading.ts
+var WORD_REVISION_VIEW = "Insertions and move destinations are applied; deletions, move sources, and deleted table rows and cells are removed; a paragraph whose mark is removed joins the next.";
+var WORD_COVERAGE = [
+  "No Word file saved by a named tool and version has been tested with this reader; its Word support is untested.",
+  "Reference-manager fields are found and returned as typed, but their embedded reference data is not decoded.",
+  "Text boxes, equations, symbols, headers, footers, document properties, charts, diagrams, imported chunks, and elements the reader does not know are reported, not converted.",
+  "Images and embedded objects are not read; their names are listed.",
+  "Hidden text is read as ordinary text. It is reported where it is set on the text itself, not where only a style hides it.",
+  "Headings come from paragraph styles and outline levels, and captions from the Caption style. Other headings and captions are read as body text.",
+  "Footnote and endnote labels are counted in order of reference and may differ from the marks Word prints.",
+  "Style, numbering, setting, font, theme, and package parts are not examined for text."
+];
+// packages/intake/src/word.ts
+import { createHash as createHash3 } from "crypto";
+
+// packages/intake/src/word-fields.ts
+var INSTRUCTIONS = [
+  [/^ADDIN\s+ZOTERO_/i, "zotero"],
+  [/^ADDIN\s+(?:CSL_CITATION|CSL_BIBLIOGRAPHY|Mendeley\b)/i, "mendeley"],
+  [/^ADDIN\s+EN\./i, "endnote"],
+  [/^ADDIN\s+CITAVI\./i, "citavi"],
+  [/^CITATION\b/i, "word_citation"],
+  [/^BIBLIOGRAPHY\b/i, "word_bibliography"]
+];
+var instructionKind = (instruction) => INSTRUCTIONS.find(([pattern]) => pattern.test(instruction.trim()))?.[1] ?? "other";
+function tagKind(tag) {
+  if (/^MENDELEY_(?:CITATION|BIBLIOGRAPHY)/i.test(tag))
+    return "mendeley";
+  if (/^Citavi(?:Placeholder|Bibliography)/i.test(tag))
+    return "citavi";
+  if (/^ZOTERO_/i.test(tag))
+    return "zotero";
+  const kind = instructionKind(tag);
+  return kind === "other" || kind.startsWith("word_") ? undefined : kind;
+}
+
+// packages/intake/src/word-zip.ts
+import { crc32, inflateRawSync as inflateRawSync2 } from "zlib";
+var MiB = 1024 * 1024;
+var WORD_LIMITS = {
+  file_bytes: 200 * MiB,
+  total_bytes: 1024 * MiB,
+  part_bytes: 200 * MiB,
+  ratio_over_bytes: 10 * MiB,
+  ratio: 200,
+  entries: 1e4,
+  xml_depth: 256,
+  xml_elements: 3000000,
+  open_fields: 64,
+  text_value_bytes: MiB,
+  embedded_bytes: 8 * MiB
+};
+
+class WordError extends Error {
+  code;
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+    this.name = "WordError";
+  }
+}
+var unreadable = (why) => {
+  throw new WordError("docx_unreadable", `The Word file cannot be read: ${why}.`);
+};
+var overLimit = (why) => {
+  throw new WordError("input_limit", `The Word file is over an input limit: ${why}.`);
+};
+var ENCRYPTED_OR_OLD = [208, 207, 17, 224];
+function openWordZip(bytes, limits) {
+  if (bytes.length > limits.file_bytes)
+    overLimit("the file's size");
+  if (ENCRYPTED_OR_OLD.every((b, i) => bytes[i] === b))
+    unreadable("it is encrypted or in the old binary Word format. Save an unencrypted .docx copy");
+  const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let end = -1;
+  for (let i = data.length - 22;i >= Math.max(0, data.length - 65557); i--) {
+    if (data.readUInt32LE(i) === 101010256 && i + 22 + data.readUInt16LE(i + 20) === data.length) {
+      end = i;
+      break;
+    }
+  }
+  if (end < 0)
+    unreadable("it is not a complete ZIP archive");
+  const count = data.readUInt16LE(end + 10);
+  const directorySize = data.readUInt32LE(end + 12);
+  const directory = data.readUInt32LE(end + 16);
+  if (count === 65535 || directory === 4294967295 || directorySize === 4294967295)
+    unreadable("ZIP64 archives are not supported");
+  if (count > limits.entries)
+    overLimit("the number of archive entries");
+  if (directory + directorySize !== end)
+    unreadable("the archive directory is damaged");
+  const entries = new Map;
+  const seen = new Set;
+  let total = 0;
+  let at = directory;
+  for (let i = 0;i < count; i++) {
+    if (at + 46 > end || data.readUInt32LE(at) !== 33639248)
+      unreadable("an archive directory entry is damaged");
+    const flags = data.readUInt16LE(at + 8);
+    const method = data.readUInt16LE(at + 10);
+    const crc = data.readUInt32LE(at + 16);
+    const packed = data.readUInt32LE(at + 20);
+    const size = data.readUInt32LE(at + 24);
+    const nameLength = data.readUInt16LE(at + 28);
+    const local = data.readUInt32LE(at + 42);
+    const next = at + 46 + nameLength + data.readUInt16LE(at + 30) + data.readUInt16LE(at + 32);
+    if (next > end)
+      unreadable("an archive directory entry is damaged");
+    const rawName = data.subarray(at + 46, at + 46 + nameLength);
+    const name = rawName.toString("utf8");
+    at = next;
+    if (!name || name.startsWith("/") || /[\\\u0000]|^[A-Za-z]:/.test(name) || name.split("/").some((s) => s === ".." || s === ".")) {
+      unreadable("an archive entry has an absolute, parent, or malformed path");
+    }
+    if (seen.has(name.toLowerCase()))
+      unreadable("two archive entries have one name");
+    seen.add(name.toLowerCase());
+    if (flags & 1)
+      unreadable("an entry is encrypted");
+    if (packed === 4294967295 || size === 4294967295 || local === 4294967295)
+      unreadable("ZIP64 archives are not supported");
+    if (size > limits.part_bytes)
+      overLimit("the size of one archive part");
+    if (size > limits.ratio_over_bytes && size > packed * limits.ratio)
+      overLimit("the expansion ratio of an archive part");
+    total += size;
+    if (total > limits.total_bytes)
+      overLimit("the total uncompressed size");
+    if (local + 30 > directory || data.readUInt32LE(local) !== 67324752)
+      unreadable("an archive entry is damaged");
+    const localName = data.readUInt16LE(local + 26);
+    const start = local + 30 + localName + data.readUInt16LE(local + 28);
+    if (!data.subarray(local + 30, local + 30 + localName).equals(rawName))
+      unreadable("an archive entry has two names");
+    if (start + packed > directory)
+      unreadable("an archive entry is cut short");
+    if (name.endsWith("/")) {
+      if (size > 0)
+        unreadable("a folder entry holds data");
+      continue;
+    }
+    entries.set(name, { method, crc, size, packed, start });
+  }
+  if (at !== end)
+    unreadable("the archive directory is damaged");
+  return {
+    names: [...entries.keys()],
+    bytes(name) {
+      const entry = entries.get(name) ?? unreadable("a part it needs is missing");
+      const packed = data.subarray(entry.start, entry.start + entry.packed);
+      let raw;
+      if (entry.method === 0)
+        raw = packed;
+      else if (entry.method === 8) {
+        try {
+          raw = inflateRawSync2(packed, { maxOutputLength: entry.size + 1 });
+        } catch {
+          return unreadable("an entry cannot be expanded to its stated size");
+        }
+      } else
+        return unreadable("an entry uses an unsupported compression method");
+      if (raw.length !== entry.size)
+        unreadable("an entry's stated size is false");
+      if (crc32(raw) >>> 0 !== entry.crc)
+        unreadable("an entry fails its checksum");
+      return raw;
+    }
+  };
+}
+
+// packages/intake/src/word-xml.ts
+var isElement = (node) => ("name" in node);
+var OOXML = "http://schemas.openxmlformats.org/";
+var STRICT = "http://purl.oclc.org/ooxml/";
+var WORD = "http://schemas.microsoft.com/office/word/";
+var NAMESPACES = new Map([
+  [`${OOXML}wordprocessingml/2006/main`, "w"],
+  [`${STRICT}wordprocessingml/main`, "w"],
+  [`${OOXML}officeDocument/2006/relationships`, "r"],
+  [`${STRICT}officeDocument/relationships`, "r"],
+  [`${OOXML}markup-compatibility/2006`, "mc"],
+  [`${OOXML}drawingml/2006/wordprocessingDrawing`, "wp"],
+  [`${STRICT}drawingml/wordprocessingDrawing`, "wp"],
+  [`${OOXML}drawingml/2006/main`, "a"],
+  [`${STRICT}drawingml/main`, "a"],
+  [`${OOXML}drawingml/2006/picture`, "pic"],
+  [`${STRICT}drawingml/picture`, "pic"],
+  [`${OOXML}officeDocument/2006/math`, "m"],
+  [`${STRICT}officeDocument/math`, "m"],
+  [`${OOXML}package/2006/relationships`, "rel"],
+  ["urn:schemas-microsoft-com:vml", "v"],
+  ["urn:schemas-microsoft-com:office:office", "o"],
+  ["urn:schemas-microsoft-com:office:word", "w10"],
+  [`${WORD}2010/wordprocessingShape`, "wps"],
+  [`${WORD}2010/wordprocessingGroup`, "wpg"],
+  [`${WORD}2010/wordprocessingCanvas`, "wpc"],
+  [`${WORD}2010/wordprocessingInk`, "wpi"],
+  [`${WORD}2010/wordprocessingDrawing`, "wp14"],
+  [`${WORD}2010/wordml`, "w14"],
+  [`${WORD}2012/wordml`, "w15"]
+]);
+var EMBEDDED_TEXT = new Set(["w:instrText", "w:delInstrText", "w:fldData"]);
+var embeddedAttribute = (element, attribute) => attribute === "o:gfxdata" || element === "w:fldSimple" && attribute === "w:instr" || element === "w:tag" && attribute === "w:val";
+var PREDEFINED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+function decode2(raw) {
+  if (!raw.includes("&"))
+    return raw;
+  return raw.replace(/&(?:(amp|lt|gt|quot|apos);|#(\d{1,7});|#x([0-9a-fA-F]{1,6});)?/g, (whole, named, decimal, hex) => {
+    if (named)
+      return PREDEFINED[named];
+    if (whole === "&")
+      return unreadable("a part holds an undefined or unfinished entity reference");
+    const code = decimal ? Number(decimal) : parseInt(hex, 16);
+    const allowed = code === 9 || code === 10 || code === 13 || code >= 32 && code <= 1114111 && !(code >= 55296 && code <= 57343) && code !== 65534 && code !== 65535;
+    return allowed ? String.fromCodePoint(code) : unreadable("a part holds a character XML does not allow");
+  });
+}
+function decodePart(bytes) {
+  try {
+    const utf16 = bytes[0] === 255 && bytes[1] === 254 ? "le" : bytes[0] === 254 && bytes[1] === 255 ? "be" : undefined;
+    if (!utf16)
+      return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    if (bytes.length % 2)
+      throw new Error("odd length");
+    const body = Buffer.from(bytes.subarray(2));
+    if (utf16 === "be")
+      body.swap16();
+    return new TextDecoder("utf-16le", { fatal: true }).decode(body);
+  } catch {
+    return unreadable("a part is not UTF-8 or UTF-16 text");
+  }
+}
+var NAME2 = /[^\s/>=<"'&]+/y;
+var ATTRIBUTE = /\s+([^\s/>=<"'&]+)\s*=\s*(?:"([^<"]*)"|'([^<']*)')/y;
+var TAG_END = /\s*(\/?)>/y;
+function parseXml(bytes, limits, budget) {
+  let source = decodePart(bytes);
+  if (source.charCodeAt(0) === 65279)
+    source = source.slice(1);
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(source))
+    unreadable("a part holds a character XML does not allow");
+  if (source.includes("\r"))
+    source = source.replace(/\r\n?/g, `
+`);
+  const broken = () => unreadable("a part is not well-formed XML");
+  const top = { name: "#document", attrs: {}, children: [], nth: 1 };
+  const rootScope = Object.create(null);
+  const stack = [{ element: top, written: "", scope: rootScope, counts: new Map }];
+  let rooted = false;
+  let last;
+  const addText = (text) => {
+    if (!text)
+      return;
+    const { element } = stack.at(-1);
+    if (stack.length === 1) {
+      if (text.trim())
+        broken();
+      return;
+    }
+    if (!last) {
+      last = { node: { text: "" }, bytes: 0 };
+      element.children.push(last.node);
+    }
+    last.node.text += text;
+    last.bytes += Buffer.byteLength(text);
+    if (last.bytes > (EMBEDDED_TEXT.has(element.name) ? limits.embedded_bytes : limits.text_value_bytes))
+      overLimit("the size of one text value");
+  };
+  let at = 0;
+  while (at < source.length) {
+    const next = source.indexOf("<", at);
+    if (next !== at) {
+      const raw = source.slice(at, next < 0 ? source.length : next);
+      if (raw.includes("]]>"))
+        broken();
+      addText(decode2(raw));
+      at = next < 0 ? source.length : next;
+      continue;
+    }
+    const after = (until, from) => {
+      const end = source.indexOf(until, from);
+      return end < 0 ? broken() : end + until.length;
+    };
+    if (source.startsWith("<!--", at))
+      at = after("-->", at + 4);
+    else if (source.startsWith("<![CDATA[", at)) {
+      const end = after("]]>", at + 9);
+      if (stack.length === 1)
+        broken();
+      addText(source.slice(at + 9, end - 3));
+      at = end;
+    } else if (source.startsWith("<!", at))
+      unreadable("a part has a document type declaration, which is not processed");
+    else if (source.startsWith("<?", at))
+      at = after("?>", at + 2);
+    else if (source[at + 1] === "/") {
+      NAME2.lastIndex = at + 2;
+      const written = NAME2.exec(source)?.[0];
+      const open = stack.pop();
+      if (stack.length === 0 || written !== open.written)
+        broken();
+      TAG_END.lastIndex = at + 2 + written.length;
+      const end = TAG_END.exec(source);
+      if (!end || end[1])
+        broken();
+      at = TAG_END.lastIndex;
+      last = undefined;
+    } else {
+      NAME2.lastIndex = at + 1;
+      const written = NAME2.exec(source)?.[0] ?? broken();
+      at += 1 + written.length;
+      const pairs = new Map;
+      for (;; ) {
+        ATTRIBUTE.lastIndex = at;
+        const found = ATTRIBUTE.exec(source);
+        if (!found)
+          break;
+        if (pairs.has(found[1]))
+          broken();
+        pairs.set(found[1], decode2((found[2] ?? found[3] ?? "").replace(/[\t\n]/g, " ")));
+        at = ATTRIBUTE.lastIndex;
+      }
+      TAG_END.lastIndex = at;
+      const end = TAG_END.exec(source) ?? broken();
+      at = TAG_END.lastIndex;
+      if (++budget.elements > limits.xml_elements)
+        overLimit("the number of XML elements");
+      if (stack.length > limits.xml_depth)
+        overLimit("the XML nesting depth");
+      const outer = stack.at(-1);
+      if (stack.length === 1) {
+        if (rooted)
+          broken();
+        rooted = true;
+      }
+      let scope = outer.scope;
+      for (const [key, value] of pairs) {
+        if (key !== "xmlns" && !key.startsWith("xmlns:"))
+          continue;
+        if (scope === outer.scope)
+          scope = Object.create(outer.scope);
+        scope[key === "xmlns" ? "" : key.slice(6)] = value;
+      }
+      const usual = (uri) => NAMESPACES.get(uri) ?? `{${uri}}`;
+      const resolve = (name, attribute) => {
+        const colon = name.indexOf(":");
+        const prefix = colon < 0 ? "" : name.slice(0, colon);
+        const local = name.slice(colon + 1);
+        if (attribute && !prefix)
+          return local;
+        const uri = scope[prefix];
+        if (!uri)
+          return name;
+        const known = usual(uri);
+        return known.startsWith("{") ? `${known}${local}` : `${known}:${local}`;
+      };
+      const name = resolve(written, false);
+      const attrs = Object.create(null);
+      for (const [key, value] of pairs) {
+        if (key === "xmlns" || key.startsWith("xmlns:"))
+          continue;
+        const resolved = resolve(key, true);
+        if (resolved in attrs)
+          broken();
+        if (Buffer.byteLength(value) > (embeddedAttribute(name, resolved) ? limits.embedded_bytes : limits.text_value_bytes))
+          overLimit("the size of one text value");
+        attrs[resolved] = value;
+      }
+      const nth = (outer.counts.get(name) ?? 0) + 1;
+      outer.counts.set(name, nth);
+      const element = { name, attrs, children: [], parent: outer.element, nth };
+      if (name === "mc:Choice") {
+        element.requires = (attrs.Requires ?? "").split(/\s+/).filter(Boolean).map((prefix) => scope[prefix] ? usual(scope[prefix]) : prefix);
+      }
+      outer.element.children.push(element);
+      if (!end[1])
+        stack.push({ element, written, scope, counts: new Map });
+      last = undefined;
+    }
+  }
+  if (stack.length !== 1 || !rooted)
+    broken();
+  return top.children.find(isElement);
+}
+function pathOf(element) {
+  const steps = [];
+  for (let at = element;at?.parent; at = at.parent)
+    steps.push(`${at.name}[${at.nth}]`);
+  return steps.reverse().join("/");
+}
+var childElements = (node) => node.children.filter(isElement);
+var childNamed = (node, name) => node?.children.find((c) => isElement(c) && c.name === name);
+function* descendants(node) {
+  for (const child of node.children) {
+    if (isElement(child)) {
+      yield child;
+      yield* descendants(child);
+    }
+  }
+}
+function* textNodes(node) {
+  for (const child of node.children) {
+    if (isElement(child))
+      yield* textNodes(child);
+    else
+      yield child;
+  }
+}
+
+// packages/intake/src/word.ts
+var set = (names) => new Set(names.split(" ").map((n) => n.includes(":") ? n : `w:${n}`));
+var CONTAINERS2 = set("document body sdtContent smartTag customXml dir bdo rubyBase");
+var PROPERTIES = set("pPr rPr tblPr tblPrEx trPr tcPr sectPr sdtPr sdtEndPr tblGrid smartTagPr customXmlPr rubyPr altChunkPr background");
+var MARKERS = set("bookmarkEnd proofErr permStart permEnd moveFromRangeStart moveFromRangeEnd moveToRangeStart moveToRangeEnd " + "customXmlInsRangeStart customXmlInsRangeEnd customXmlDelRangeStart customXmlDelRangeEnd customXmlMoveFromRangeStart " + "customXmlMoveFromRangeEnd customXmlMoveToRangeStart customXmlMoveToRangeEnd lastRenderedPageBreak footnoteRef endnoteRef " + "annotationRef separator continuationSeparator");
+var GENERATED = set("pgNum dayShort dayLong monthShort monthLong yearShort yearLong");
+var REMOVED = set("del moveFrom");
+var INLINE_TEXT = new Set(["w:t", "a:t", "m:t"]);
+var LAYOUT = new Set(["wp:posOffset", "wp:align", "wp14:pctWidth", "wp14:pctHeight", "wp14:pctPosHOffset", "wp14:pctPosVOffset"]);
+var UNDERSTOOD = new Set(["w", "a", "pic", "m", "v", "o", "wp", "wp14", "wps", "wpg", "wpc", "wpi", "w14", "w15"]);
+var blank2 = (text) => !/\S/.test(text);
+var mark = (node, disposition) => {
+  node.disposition ??= disposition;
+};
+var on = (element) => element !== undefined && !["0", "false", "off", "none"].includes(element.attrs["w:val"] ?? "");
+var marksRemoval = (settings) => settings !== undefined && childElements(settings).some((c) => REMOVED.has(c.name));
+var value2 = (element, name) => childNamed(element, name)?.attrs["w:val"];
+var stated = (attrs) => ({
+  ...attrs["w:author"] !== undefined ? { author: attrs["w:author"] } : {},
+  ...attrs["w:date"] !== undefined ? { date: attrs["w:date"] } : {}
+});
+function styleReader(styles) {
+  const known = new Map;
+  return (id) => {
+    if (id === undefined)
+      return {};
+    const cached = known.get(id);
+    if (cached)
+      return cached;
+    const found = {};
+    let decided = false;
+    let numbering;
+    for (let at = id, depth = 0;at !== undefined && depth < 20; depth++) {
+      const style = styles.get(at);
+      const name = value2(style, "w:name") ?? at;
+      const properties = childNamed(style, "w:pPr");
+      numbering ??= value2(childNamed(properties, "w:numPr"), "w:numId");
+      if (!decided) {
+        const heading = /^heading ?([1-9])$/i.exec(name)?.[1];
+        const outline = value2(properties, "w:outlineLvl");
+        if (/^caption$/i.test(name))
+          found.caption = decided = true;
+        else if (outline !== undefined) {
+          decided = true;
+          if (Number(outline) < 9)
+            found.level = Number(outline) + 1;
+        } else if (heading || /^title$/i.test(name)) {
+          decided = true;
+          found.level = Number(heading ?? 1);
+        }
+      }
+      at = value2(style, "w:basedOn");
+    }
+    if (numbering !== undefined && numbering !== "0")
+      found.numbered = true;
+    known.set(id, found);
+    return found;
+  };
+}
+
+class Reader {
+  limits;
+  paragraphs = [];
+  items = [];
+  fields = [];
+  revisions = [];
+  anchors = new Map;
+  notes = { footnote: new Map, endnote: new Map };
+  noteParts = { footnote: "", endnote: "" };
+  usedNotes = new Set;
+  removedNotes = new Set;
+  labels = { footnote: 0, endnote: 0 };
+  tables = 0;
+  format = () => ({});
+  targets = new Map;
+  constructor(limits) {
+    this.limits = limits;
+  }
+  story(part, mode, extra = {}) {
+    return { part, mode, location: "body", lines: [], fields: [], tables: [], ...extra };
+  }
+  gathering(parent, fields = []) {
+    const host = parent.mode === "document" ? parent : parent.host;
+    return this.story(parent.part, "collect", {
+      fields,
+      location: parent.location,
+      ...host ? { host } : {},
+      ...parent.comment !== undefined ? { comment: parent.comment } : {}
+    });
+  }
+  readOutside(root, entries, story) {
+    for (const child of root.children) {
+      if (!isElement(child))
+        this.loose(root, child, story);
+      else if (!entries.has(child))
+        this.visit(child, story);
+    }
+    this.finish(story);
+  }
+  read(element, story) {
+    this.walk(element, story);
+    return this.finish(story);
+  }
+  finish(story) {
+    this.flush(story);
+    if (story.fields.length > 0)
+      unreadable("a field is not closed");
+    return story.lines.join(`
+`);
+  }
+  place(story, element) {
+    const place = { part: story.part, path: pathOf(element), ...story.comment !== undefined ? { comment: story.comment } : {} };
+    const flow = story.mode === "document" ? story : story.host;
+    if (flow?.building) {
+      place.start = place.end = flow.building.text.length;
+      flow.building.places.push(place);
+    } else if (flow)
+      place.after = this.paragraphs.length;
+    return place;
+  }
+  item(kind, text, place, detail) {
+    this.items.push({ kind, text, place, ...detail !== undefined ? { detail } : {} });
+  }
+  revision(kind, element, story) {
+    this.revisions.push({ kind, ...stated(element.attrs), place: this.place(story, element) });
+  }
+  building(story) {
+    return story.building ??= { text: "", bytes: 0, places: [], notes: [], format: {} };
+  }
+  flush(story) {
+    const built = story.building;
+    if (!built)
+      return;
+    delete story.building;
+    if (story.mode !== "document") {
+      if (!blank2(built.text))
+        story.lines.push(built.text);
+      return;
+    }
+    if (blank2(built.text) && built.notes.length === 0) {
+      for (const place of built.places) {
+        delete place.start;
+        delete place.end;
+        place.after = this.paragraphs.length;
+      }
+      return;
+    }
+    const table = story.tables.at(-1);
+    const location = table ? "table" : story.location === "body" && built.format.caption ? "caption" : story.location;
+    const index = this.paragraphs.length;
+    this.paragraphs.push({
+      text: built.text,
+      location,
+      ...location === "body" && built.format.level !== undefined && !blank2(built.text) ? { headingLevel: built.format.level } : {},
+      ...story.note !== undefined ? { note: story.note } : {},
+      ...built.notes.length ? { noteRefs: built.notes.map((n) => ({ at: n.at, location: n.kind, note: n.label })) } : {},
+      ...table ? { table: { ...table } } : {}
+    });
+    for (const place of built.places)
+      place.paragraph = index;
+    if (built.format.numbered && built.element) {
+      this.item("list_number", "", { part: story.part, path: pathOf(built.element), paragraph: index, start: 0, end: 0 });
+    }
+    for (const note of built.notes) {
+      const element = this.notes[note.kind].get(note.id);
+      this.read(element, this.story(this.noteParts[note.kind], "document", { location: note.kind, note: note.label }));
+    }
+  }
+  write(story, text, source) {
+    const instruction = story.fields.findLast((f) => f.from === undefined);
+    if (instruction) {
+      this.extend(instruction, text);
+      if (source)
+        mark(source, "reported");
+      return;
+    }
+    if (source)
+      mark(source, story.mode === "collect" ? "reported" : "converted");
+    if (!text)
+      return;
+    const built = this.building(story);
+    built.text += text;
+    built.bytes += Buffer.byteLength(text);
+    if (built.bytes > this.limits.text_value_bytes)
+      overLimit("the size of one paragraph");
+  }
+  extend(field, text) {
+    field.instruction += text;
+    field.bytes += Buffer.byteLength(text);
+    if (field.bytes > this.limits.embedded_bytes)
+      overLimit("the size of one embedded field");
+  }
+  walk(element, story, except) {
+    for (const child of element.children) {
+      if (!isElement(child))
+        this.loose(element, child, story);
+      else if (child !== except)
+        this.visit(child, story);
+    }
+  }
+  loose(parent, node, story) {
+    if (INLINE_TEXT.has(parent.name) && story.mode === "collect") {
+      this.write(story, node.text, node);
+    } else if (!blank2(node.text)) {
+      if (LAYOUT.has(parent.name))
+        mark(node, "layout");
+      else if (story.mode === "collect") {
+        this.flush(story);
+        this.write(story, node.text, node);
+        this.flush(story);
+      } else {
+        mark(node, "reported");
+        this.item("unexpected_text", node.text, this.place(story, parent), parent.name);
+      }
+    }
+  }
+  textElement(element, story, take) {
+    for (const child of element.children) {
+      if (isElement(child))
+        this.visit(child, story);
+      else
+        take(child);
+    }
+  }
+  visit(element, story) {
+    const { name, attrs } = element;
+    if (CONTAINERS2.has(name))
+      return this.walk(element, story);
+    if (PROPERTIES.has(name))
+      return this.properties(element, story);
+    if (MARKERS.has(name))
+      return this.walk(element, story);
+    if (REMOVED.has(name)) {
+      this.revision(name === "w:del" ? "deletion" : "move_from", element, story);
+      return this.remove(element, story);
+    }
+    if (GENERATED.has(name)) {
+      this.item("generated_text", "", this.place(story, element), name);
+      return this.walk(element, story);
+    }
+    switch (name) {
+      case "w:p":
+        return this.paragraph(element, story);
+      case "w:r":
+        return this.run(element, story);
+      case "w:t":
+        return this.textElement(element, story, (node) => this.write(story, node.text, node));
+      case "w:tab":
+      case "w:ptab":
+        this.write(story, " ");
+        return this.walk(element, story);
+      case "w:br":
+        this.write(story, attrs["w:type"] === "page" ? " " : `
+`);
+        return this.walk(element, story);
+      case "w:cr":
+        this.write(story, `
+`);
+        return this.walk(element, story);
+      case "w:noBreakHyphen":
+        this.write(story, "-");
+        return this.walk(element, story);
+      case "w:softHyphen":
+        return this.walk(element, story);
+      case "w:ins":
+      case "w:moveTo":
+        this.revision(name === "w:ins" ? "insertion" : "move_to", element, story);
+        return this.walk(element, story);
+      case "w:delText":
+      case "w:delInstrText":
+        return this.remove(element, story);
+      case "w:hyperlink":
+        if (attrs["w:tooltip"])
+          this.item("attribute_text", attrs["w:tooltip"], this.place(story, element), "w:tooltip");
+        return this.walk(element, story);
+      case "w:tbl":
+        return this.table(element, story);
+      case "w:tr":
+        return this.row(element, story);
+      case "w:tc":
+        return this.cell(element, story);
+      case "w:sdt":
+        return this.contentControl(element, story);
+      case "w:fldSimple":
+        return this.simpleField(element, story);
+      case "w:fldChar":
+        return this.fieldCharacter(element, story);
+      case "w:instrText":
+        return this.textElement(element, story, (node) => {
+          const field = story.fields.at(-1);
+          if (field && field.from === undefined) {
+            this.extend(field, node.text);
+            mark(node, "reported");
+          } else if (!blank2(node.text)) {
+            mark(node, "reported");
+            this.item("unexpected_text", node.text, this.place(story, element), name);
+          }
+        });
+      case "w:fldData": {
+        const field = story.fields.at(-1);
+        if (!field)
+          break;
+        return this.textElement(element, story, (node) => {
+          field.data = (field.data ?? "") + node.text;
+          mark(node, "reported");
+        });
+      }
+      case "w:ffData":
+        for (const inner of descendants(element)) {
+          const typed = inner.name === "w:default" && inner.parent?.name === "w:textInput" || inner.name === "w:listEntry";
+          if (typed && inner.attrs["w:val"])
+            this.item("attribute_text", inner.attrs["w:val"], this.place(story, inner), inner.name);
+        }
+        return this.properties(element, story);
+      case "w:bookmarkStart":
+        if (/^ZOTERO_/i.test(attrs["w:name"] ?? "")) {
+          const place = this.place(story, element);
+          this.fields.push({ kind: "zotero", form: "bookmark", instruction: attrs["w:name"], decoded: false, from: place, to: place });
+        }
+        return this.walk(element, story);
+      case "w:commentRangeStart":
+        this.anchor(element, story, "start");
+        return this.walk(element, story);
+      case "w:commentRangeEnd":
+        this.anchor(element, story, "end");
+        return this.walk(element, story);
+      case "w:commentReference":
+        this.anchor(element, story, "mark");
+        return this.walk(element, story);
+      case "w:footnoteReference":
+        this.noteReference(element, story, "footnote");
+        return this.walk(element, story);
+      case "w:endnoteReference":
+        this.noteReference(element, story, "endnote");
+        return this.walk(element, story);
+      case "w:sym":
+        this.item("symbol", "", this.place(story, element), `font ${attrs["w:font"] ?? "not stated"}, character ${attrs["w:char"] ?? "not stated"}`);
+        return this.walk(element, story);
+      case "w:ruby": {
+        for (const child of element.children) {
+          if (!isElement(child))
+            this.loose(element, child, story);
+          else if (child.name === "w:rt")
+            this.reported(child, story, "ruby_text");
+          else
+            this.visit(child, story);
+        }
+        return;
+      }
+      case "w:drawing":
+      case "w:pict":
+        return this.graphic(element, story, "drawing");
+      case "w:txbxContent":
+        return this.textBox(element, story);
+      case "w:object":
+        return this.graphic(element, story, "embedded_object");
+      case "mc:AlternateContent":
+        return this.alternate(element, (branch) => this.walk(branch, story), story);
+      case "a:p":
+        this.walk(element, story);
+        if (story.mode === "collect")
+          this.flush(story);
+        return;
+      case "w:altChunk": {
+        this.item("imported_chunk", "", this.place(story, element), this.targets.get(attrs["r:id"] ?? "") ?? "target not found");
+        return this.walk(element, story);
+      }
+    }
+    if (story.mode === "collect")
+      return this.walk(element, story);
+    if (name === "m:oMath" || name === "m:oMathPara")
+      return this.reported(element, story, "equation");
+    this.reported(element, story, "unknown_element", name);
+  }
+  reported(element, story, kind, detail) {
+    const place = this.place(story, element);
+    const inner = this.gathering(story, story.fields);
+    this.walk(element, inner);
+    this.flush(inner);
+    this.item(kind, inner.lines.join(`
+`), place, detail);
+  }
+  properties(element, story) {
+    const visit = (node) => {
+      for (const child of childElements(node)) {
+        if (child.name.startsWith("w:") && child.name.endsWith("Change")) {
+          this.revision("formatting", child, story);
+          continue;
+        }
+        const inRunSettings = node.name === "w:rPr" && node.parent?.name === "w:pPr";
+        const inserted = child.name === "w:ins" || child.name === "w:moveTo";
+        const removed = REMOVED.has(child.name);
+        if (inRunSettings && (inserted || removed))
+          this.revision(inserted ? "paragraph_mark_inserted" : "paragraph_mark_removed", child, story);
+        else if (node.name === "w:trPr" && (inserted || removed))
+          this.revision(inserted ? "row_inserted" : "row_deleted", child, story);
+        else if (child.name === "w:cellIns")
+          this.revision("cell_inserted", child, story);
+        else if (child.name === "w:cellDel")
+          this.revision("cell_deleted", child, story);
+        else if (child.name === "w:cellMerge")
+          this.revision("cell_merged", child, story);
+        else
+          visit(child);
+      }
+    };
+    visit(element);
+    const held = [...textNodes(element)].filter((n) => n.disposition === undefined && !blank2(n.text));
+    if (held.length > 0) {
+      for (const node of held)
+        mark(node, "reported");
+      this.item("unexpected_text", held.map((n) => n.text).join(`
+`), this.place(story, element), element.name);
+    }
+  }
+  remove(element, story) {
+    for (const node of textNodes(element))
+      mark(node, "removed");
+    for (const inner of descendants(element)) {
+      if (inner.name === "w:footnoteReference" || inner.name === "w:endnoteReference") {
+        const note = this.notes[inner.name === "w:footnoteReference" ? "footnote" : "endnote"].get(inner.attrs["w:id"] ?? "");
+        if (note)
+          this.removedNotes.add(note);
+      } else if (inner.name === "w:commentRangeStart")
+        this.anchor(inner, story, "start", true);
+      else if (inner.name === "w:commentRangeEnd")
+        this.anchor(inner, story, "end", true);
+      else if (inner.name === "w:commentReference")
+        this.anchor(inner, story, "mark", true);
+    }
+  }
+  paragraph(element, story) {
+    const properties = childNamed(element, "w:pPr");
+    const built = this.building(story);
+    if (properties)
+      this.properties(properties, story);
+    const style = this.format(value2(properties, "w:pStyle"));
+    const outline = value2(properties, "w:outlineLvl");
+    const numbering = value2(childNamed(properties, "w:numPr"), "w:numId");
+    const level = outline === undefined ? style.level : Number(outline) < 9 ? Number(outline) + 1 : undefined;
+    const numbered = numbering === undefined ? style.numbered : numbering !== "0";
+    built.format = { ...level !== undefined ? { level } : {}, ...style.caption ? { caption: true } : {}, ...numbered ? { numbered } : {} };
+    built.element = element;
+    this.walk(element, story, properties);
+    if (!marksRemoval(childNamed(properties, "w:rPr")))
+      this.flush(story);
+  }
+  run(element, story) {
+    const hidden = story.mode === "document" && on(childNamed(childNamed(element, "w:rPr"), "w:vanish"));
+    const before = story.building;
+    const from = before?.text.length ?? 0;
+    this.walk(element, story);
+    const built = story.building;
+    if (hidden && built && (before === undefined || built === before) && built.text.length > from) {
+      const place = this.place(story, element);
+      place.start = from;
+      this.item("hidden_text", built.text.slice(from), place);
+    }
+  }
+  table(element, story) {
+    this.flush(story);
+    story.tables.push({ table: story.mode === "document" ? ++this.tables : 0, row: 0, cell: 0 });
+    this.walk(element, story);
+    this.flush(story);
+    story.tables.pop();
+  }
+  row(element, story) {
+    const properties = childNamed(element, "w:trPr");
+    if (marksRemoval(properties)) {
+      this.properties(properties, story);
+      return this.remove(element, story);
+    }
+    const table = story.tables.at(-1);
+    if (table) {
+      table.row++;
+      table.cell = 0;
+    }
+    this.walk(element, story);
+  }
+  cell(element, story) {
+    const properties = childNamed(element, "w:tcPr");
+    if (childNamed(properties, "w:cellDel")) {
+      this.properties(properties, story);
+      return this.remove(element, story);
+    }
+    this.flush(story);
+    const table = story.tables.at(-1);
+    if (table)
+      table.cell++;
+    this.walk(element, story);
+    this.flush(story);
+  }
+  contentControl(element, story) {
+    const properties = childNamed(element, "w:sdtPr");
+    const tag = value2(properties, "w:tag");
+    const kind = (tag === undefined ? undefined : tagKind(tag)) ?? (childNamed(properties, "w:citation") ? "word_citation" : childNamed(properties, "w:bibliography") ? "word_bibliography" : undefined);
+    const placeholder = on(childNamed(properties, "w:showingPlcHdr"));
+    const from = kind ? this.place(story, element) : undefined;
+    for (const child of element.children) {
+      if (!isElement(child))
+        this.loose(element, child, story);
+      else if (placeholder && child.name === "w:sdtContent")
+        this.reported(child, story, "placeholder_text");
+      else
+        this.visit(child, story);
+    }
+    if (kind)
+      this.fields.push({ kind, form: "content_control", instruction: tag ?? "", decoded: false, from, to: this.place(story, element) });
+  }
+  simpleField(element, story) {
+    const instruction = element.attrs["w:instr"] ?? "";
+    const data = childNamed(element, "w:fldData");
+    let stored;
+    if (data) {
+      stored = "";
+      for (const node of textNodes(data)) {
+        stored += node.text;
+        mark(node, "reported");
+      }
+    }
+    const from = this.place(story, element);
+    this.walk(element, story, data);
+    this.fields.push({
+      kind: instructionKind(instruction),
+      form: "simple_field",
+      instruction,
+      ...stored !== undefined ? { data: stored } : {},
+      decoded: false,
+      from,
+      to: this.place(story, element)
+    });
+  }
+  fieldCharacter(element, story) {
+    const type = element.attrs["w:fldCharType"];
+    const open = story.fields.at(-1);
+    if (type === "begin") {
+      if (story.fields.length >= this.limits.open_fields)
+        overLimit("the number of fields inside one another");
+      story.fields.push({ instruction: "", bytes: 0 });
+      return this.walk(element, story);
+    }
+    if (type !== "separate" && type !== "end" || !open || type === "separate" && open.from) {
+      unreadable("a field does not open and close in order");
+    }
+    this.walk(element, story);
+    if (type === "separate")
+      open.from = this.place(story, element);
+    else {
+      story.fields.pop();
+      const to = this.place(story, element);
+      this.fields.push({
+        kind: instructionKind(open.instruction),
+        form: "field",
+        instruction: open.instruction,
+        ...open.data !== undefined ? { data: open.data } : {},
+        decoded: false,
+        from: open.from ?? to,
+        to
+      });
+    }
+  }
+  anchor(element, story, which, removed = false) {
+    if (story.mode === "comment")
+      return;
+    const id = element.attrs["w:id"] ?? "";
+    let anchor = this.anchors.get(id);
+    if (!anchor)
+      this.anchors.set(id, anchor = {});
+    anchor[which] ??= this.place(story, element);
+    if (removed)
+      anchor.removed = true;
+  }
+  noteReference(element, story, kind) {
+    const id = element.attrs["w:id"] ?? "";
+    const note = this.notes[kind].get(id);
+    const unread = (item) => this.item(item, "", this.place(story, element), `${kind} ${id}`);
+    if (!note)
+      return unread("missing_note");
+    if (story.mode !== "document" || story.location !== "body" || story.fields.some((f) => f.from === undefined)) {
+      return unread("unread_note_reference");
+    }
+    if (this.usedNotes.has(note))
+      return unread("repeated_note_reference");
+    this.usedNotes.add(note);
+    const built = this.building(story);
+    built.notes.push({ kind, id, label: String(++this.labels[kind]), at: built.text.length });
+  }
+  textBox(element, story) {
+    const place = this.place(story, element);
+    this.item("text_box", this.read(element, this.gathering(story)), place);
+  }
+  graphic(element, story, kind) {
+    const place = this.place(story, element);
+    const before = this.items.length;
+    const described = new Set;
+    let shape = "";
+    const scan = (node) => {
+      for (const child of node.children) {
+        if (!isElement(child)) {
+          if (LAYOUT.has(node.name))
+            mark(child, "layout");
+          else if (node.name === "a:t" || !blank2(child.text)) {
+            shape += child.text;
+            mark(child, "reported");
+          }
+        } else if (child.name === "w:txbxContent")
+          this.textBox(child, story);
+        else if (child.name === "mc:AlternateContent")
+          this.alternate(child, scan, story);
+        else if (REMOVED.has(child.name))
+          this.visit(child, story);
+        else {
+          for (const key of ["descr", "title", "alt", "o:title", ...child.name === "v:textpath" ? ["string"] : []]) {
+            const text = child.attrs[key];
+            if (text && !blank2(text) && !described.has(text)) {
+              described.add(text);
+              this.item("attribute_text", text, this.place(story, child), `${child.name} ${key}`);
+            }
+          }
+          scan(child);
+          if (child.name === "a:p")
+            shape += `
+`;
+        }
+      }
+    };
+    scan(element);
+    if (!blank2(shape))
+      this.item("shape_text", shape.trim(), place);
+    if (kind === "embedded_object" || this.items.length === before)
+      this.item(kind, "", place);
+  }
+  alternate(element, take, story) {
+    const branches = childElements(element).filter((c) => c.name === "mc:Choice" || c.name === "mc:Fallback");
+    const chosen = branches.find((b) => b.name === "mc:Choice" && b.requires.every((r) => UNDERSTOOD.has(r))) ?? branches.find((b) => b.name === "mc:Fallback") ?? branches[0];
+    for (const child of element.children) {
+      if (!isElement(child))
+        this.loose(element, child, story);
+      else if (!branches.includes(child))
+        this.visit(child, story);
+    }
+    if (!chosen)
+      return;
+    const squashed = (text) => text.replace(/\s+/g, "");
+    const expected = squashed(plainText(chosen));
+    take(chosen);
+    for (const branch of branches) {
+      if (branch === chosen)
+        continue;
+      const text = plainText(branch);
+      const differs = squashed(text) !== "" && squashed(text) !== expected;
+      for (const node of textNodes(branch))
+        mark(node, differs ? "reported" : "duplicate");
+      if (differs)
+        this.item("alternate_content", text.trim(), this.place(story, branch));
+    }
+  }
+}
+function plainText(element) {
+  let text = "";
+  const visit = (node) => {
+    for (const child of node.children) {
+      if (!isElement(child)) {
+        if (!LAYOUT.has(node.name) && (INLINE_TEXT.has(node.name) || !blank2(child.text)))
+          text += child.text;
+      } else if (REMOVED.has(child.name)) {
+        for (const removed of textNodes(child))
+          mark(removed, "removed");
+      } else {
+        visit(child);
+        if (child.name === "w:p" || child.name === "a:p")
+          text += `
+`;
+      }
+    }
+  };
+  visit(element);
+  return text;
+}
+var SUPPORT = /^(?:\[Content_Types\]\.xml|(?:.*\/)?_rels\/[^/]*\.rels|word\/(?:styles|stylesWithEffects|settings|fontTable|webSettings|numbering|people|commentsExtended|commentsIds|commentsExtensible)\.xml|word\/theme\/[^/]+\.xml|customXml\/itemProps\d*\.xml)$/;
+var TEXT_PART = /\.(?:html?|xhtml|mht|mhtml|rtf|txt)$/i;
+var PART_KINDS = [
+  [/(?:^|\/)header\d*\.xml$/i, "header"],
+  [/(?:^|\/)footer\d*\.xml$/i, "footer"],
+  [/^docProps\//i, "metadata"],
+  [/^customXml\//i, "custom_data"],
+  [/(?:^|\/)glossary\//i, "glossary"],
+  [/(?:^|\/)charts?\//i, "chart"],
+  [/(?:^|\/)diagrams?\//i, "diagram"]
+];
+function relationships(source, zip, parse) {
+  const slash = source.lastIndexOf("/") + 1;
+  const folder = source.slice(0, slash);
+  const name = `${folder}_rels/${source.slice(slash)}.rels`;
+  if (!zip.names.includes(name))
+    return;
+  const found = [];
+  for (const element of childElements(parse(name))) {
+    const { Id: id, Type: type, Target: target, TargetMode: mode } = element.attrs;
+    if (!id || !type || !target || mode === "External")
+      continue;
+    const steps = [];
+    for (const step of (target.startsWith("/") ? target.slice(1) : folder + target).split("/")) {
+      if (step === "..") {
+        if (steps.pop() === undefined)
+          unreadable("a relationship leads outside the package");
+      } else if (step !== "." && step !== "")
+        steps.push(step);
+    }
+    found.push({ id, type, target: steps.join("/") });
+  }
+  return found;
+}
+function byId(root, name) {
+  const entries = new Map;
+  const others = [];
+  for (const element of childElements(root)) {
+    const type = element.attrs["w:type"];
+    if (element.name !== name)
+      continue;
+    if (type !== undefined && type !== "normal")
+      others.push(element);
+    else {
+      const id = element.attrs["w:id"] ?? "";
+      if (entries.has(id))
+        unreadable("two notes or comments have one ID");
+      entries.set(id, element);
+    }
+  }
+  return { entries, others };
+}
+function readWord(file, bytes, limits = WORD_LIMITS) {
+  const zip = openWordZip(bytes, limits);
+  const budget = { elements: 0 };
+  const parsed = new Map;
+  const parse = (name) => {
+    let root = parsed.get(name);
+    if (!root)
+      parsed.set(name, root = parseXml(zip.bytes(name), limits, budget));
+    return root;
+  };
+  const has = new Set(zip.names);
+  const needed = (name) => has.has(name) ? name : unreadable("a part its relationships name is missing");
+  const packaged = relationships("", zip, parse);
+  const named = packaged?.find((r) => r.type.endsWith("/officeDocument"))?.target;
+  const main = named !== undefined ? needed(named) : packaged === undefined && has.has("word/document.xml") ? "word/document.xml" : unreadable("it names no main document");
+  const related = relationships(main, zip, parse);
+  const folder = main.slice(0, main.lastIndexOf("/") + 1);
+  const partOf = (kind, usual) => {
+    if (related) {
+      const found = related.find((r) => r.type.endsWith(`/${kind}`));
+      return found && needed(found.target);
+    }
+    return has.has(folder + usual) ? folder + usual : undefined;
+  };
+  const root = parse(main);
+  if (root.name !== "w:document" || !childNamed(root, "w:body"))
+    unreadable("the main part is not a Word document");
+  const reader = new Reader(limits);
+  reader.targets = new Map((related ?? []).map((r) => [r.id, r.target]));
+  const stylesPart = partOf("styles", "styles.xml");
+  reader.format = styleReader(new Map((stylesPart ? childElements(parse(stylesPart)) : []).filter((e) => e.name === "w:style").map((e) => [e.attrs["w:styleId"] ?? "", e])));
+  const examined = new Set([main]);
+  const noteLists = ["footnote", "endnote"].map((kind) => {
+    const name = partOf(`${kind}s`, `${kind}s.xml`);
+    if (!name)
+      return;
+    examined.add(name);
+    const found = byId(parse(name), `w:${kind}`);
+    reader.notes[kind] = found.entries;
+    reader.noteParts[kind] = name;
+    return { kind, name, ...found };
+  });
+  reader.read(root, reader.story(main, "document"));
+  for (const list of noteLists) {
+    if (!list)
+      continue;
+    const all = new Set([...list.entries.values(), ...list.others]);
+    reader.readOutside(parse(list.name), all, reader.story(list.name, "comment"));
+    for (const note of all) {
+      if (reader.usedNotes.has(note))
+        continue;
+      if (reader.removedNotes.has(note)) {
+        for (const node of textNodes(note))
+          mark(node, "removed");
+        continue;
+      }
+      const text = reader.read(note, reader.story(list.name, "collect"));
+      if (!blank2(text)) {
+        reader.item("unreferenced_note", text, { part: list.name, path: pathOf(note) }, note.attrs["w:type"] ?? `${list.kind} ${note.attrs["w:id"] ?? ""}`);
+      }
+    }
+  }
+  const commentsPart = partOf("comments", "comments.xml");
+  if (commentsPart)
+    examined.add(commentsPart);
+  const chunks = new Set((related ?? []).filter((r) => r.type.endsWith("/aFChunk")).map((r) => r.target));
+  const parts = zip.names.map((name) => {
+    if (examined.has(name))
+      return { name, disposition: "read" };
+    if (name === stylesPart || SUPPORT.test(name) && !chunks.has(name))
+      return { name, disposition: "support" };
+    const kind = PART_KINDS.find(([pattern]) => pattern.test(name))?.[1] ?? "other_part";
+    if (/\.xml$/i.test(name)) {
+      const part = parse(name);
+      examined.add(name);
+      const text = reader.read(part, reader.story(name, "collect"));
+      if (!blank2(text))
+        reader.item(kind, text, { part: name, path: pathOf(part) });
+      return { name, disposition: "reported" };
+    }
+    if (TEXT_PART.test(name)) {
+      const text = new TextDecoder().decode(zip.bytes(name));
+      if (!blank2(text))
+        reader.item(kind, text, { part: name, path: "" });
+      return { name, disposition: "reported" };
+    }
+    return { name, disposition: "not_read" };
+  });
+  const comments = [];
+  if (commentsPart) {
+    const part = parse(commentsPart);
+    const { entries, others } = byId(part, "w:comment");
+    reader.readOutside(part, new Set([...entries.values(), ...others]), reader.story(commentsPart, "comment"));
+    for (const other of others) {
+      const text = reader.read(other, reader.story(commentsPart, "collect"));
+      reader.item("other_part", text, { part: commentsPart, path: pathOf(other) }, "w:comment");
+    }
+    for (const [id, element] of entries) {
+      const text = reader.read(element, reader.story(commentsPart, "comment", { comment: id }));
+      const anchor = reader.anchors.get(id);
+      const from = anchor?.start ?? anchor?.mark ?? anchor?.end;
+      const to = anchor?.end ?? anchor?.mark ?? anchor?.start;
+      const range = anchor?.start !== undefined && anchor.end !== undefined;
+      const initials = element.attrs["w:initials"];
+      const paragraph = range && from.paragraph !== undefined && from.paragraph === to.paragraph ? reader.paragraphs[from.paragraph] : undefined;
+      comments.push({
+        id,
+        ...stated(element.attrs),
+        ...initials !== undefined ? { initials } : {},
+        text,
+        anchor: range ? "range" : from ? "point" : "none",
+        ...from ? { from, to } : {},
+        ...paragraph ? { anchoredText: paragraph.text.slice(from.start, to.end) } : {},
+        ...anchor?.removed ? { onRemovedText: true } : {}
+      });
+    }
+  }
+  const known = new Set(comments.map((c) => c.id));
+  for (const [id, anchor] of reader.anchors) {
+    if (!known.has(id))
+      reader.item("missing_comment", "", anchor.start ?? anchor.mark ?? anchor.end, `comment ${id}`);
+  }
+  return {
+    file,
+    sha256: createHash3("sha256").update(bytes).digest("hex"),
+    size: bytes.length,
+    support: "untested",
+    revisionView: WORD_REVISION_VIEW,
+    coverage: [...WORD_COVERAGE],
+    document: { file, paragraphs: reader.paragraphs },
+    comments,
+    fields: reader.fields,
+    revisions: reader.revisions,
+    items: reader.items,
+    parts,
+    account: account([...examined].map((name) => [name, parse(name)]))
+  };
+}
+function account(parts) {
+  const counts = { values: 0, converted: 0, removed: 0, reported: 0, layout: 0, duplicate: 0 };
+  for (const [name, root] of parts) {
+    for (const node of textNodes(root)) {
+      if (blank2(node.text))
+        continue;
+      if (!node.disposition)
+        throw new Error(`the Word account does not add up: a text value in ${name} has no end`);
+      counts.values++;
+      counts[node.disposition]++;
+    }
+  }
+  return counts;
+}
+// packages/intake/src/legacy.ts
+var LEGACY_LIMITS = {
+  fileBytes: 100 * 1024 * 1024,
+  entries: 1e5,
+  depth: 64,
+  fieldBytes: 1024 * 1024,
+  expandedUnits: 100 * 1024 * 1024,
+  faults: 100
+};
+// packages/intake/src/legacy-tex.ts
+var FORMATTING = new Set(["emph", "textit", "textbf", "textsc", "textsl", "textsf", "texttt", "textrm", "textup", "mbox"]);
+
+// packages/intake/src/legacy-map.ts
+var CSL_TYPES = new Set(("article article-journal article-magazine article-newspaper bill book broadcast chapter classic collection " + "dataset document entry entry-dictionary entry-encyclopedia event figure graphic hearing interview legal_case legislation " + "manuscript map motion_picture musical_score pamphlet paper-conference patent performance periodical personal_communication " + "post post-weblog regulation report review review-book software song speech standard thesis treaty webpage").split(" "));
+var CSL_NAMES = new Set(("author chair collection-editor compiler composer container-author contributor curator director editor " + "editorial-director executive-producer guest host illustrator interviewer narrator organizer original-author performer producer " + "recipient reviewed-author script-writer series-creator translator").split(" "));
+var CSL_DATES = new Set("accessed available-date event-date original-date submitted".split(" "));
+var CSL_VARIABLES = new Set(("abstract annote archive archive_collection archive_location archive-place authority call-number " + "chapter-number citation-label citation-number collection-number collection-title container-title container-title-short " + "dimensions division edition event event-title event-place genre issue jurisdiction keyword language license medium note " + "number number-of-pages number-of-volumes original-publisher original-publisher-place original-title page part part-title " + "printing publisher publisher-place references reviewed-genre reviewed-title scale section source status supplement " + "title-short URL version volume volume-title").split(" "));
+var VERBATIM = new Set(["url", "doi"]);
+// packages/intake/src/repeated.ts
+var RUN_WORDS = 12;
+var REPEATED_SHARE = 0.2;
+function unbracketed(text) {
+  let out = text;
+  for (let before = "";before !== out; ) {
+    before = out;
+    out = out.replace(/\([^()]*\)|\[[^[\]]*\]/g, " ");
+  }
+  return out;
+}
+function runs2(texts) {
+  const words = texts.flatMap((t) => fold2(unbracketed(t)).match(/[\p{L}\p{N}]+/gu) ?? []);
+  const out = new Set;
+  for (let i = 0;i + RUN_WORDS <= words.length; i++)
+    out.add(words.slice(i, i + RUN_WORDS).join(" "));
+  return out;
+}
+function newRuns(document, lists) {
+  return runs2(document.paragraphs.filter((p, i) => p.location === "body" && !lists.some((l) => i >= l.start && i < l.end)).map((p) => p.text));
+}
+function takenRuns(corpus, manuscript) {
+  const texts = new Map;
+  for (const chapter of manuscript.chapters) {
+    const record = corpus.byId.get(chapter.id)?.data;
+    const created = record?.created;
+    if (typeof created?.import !== "string")
+      continue;
+    const body = chapter.blocks.filter((b) => !b.note && b.kind !== "unconverted").map((b) => b.text);
+    texts.set(created.import, [...texts.get(created.import) ?? [], ...body]);
+  }
+  return new Map([...texts].map(([batch, body]) => [batch, runs2(body)]));
+}
+var shareIn = (fresh, earlier) => fresh.size === 0 ? 0 : [...fresh].filter((r) => earlier.has(r)).length / fresh.size;
+
+// packages/intake/src/takeover-chapter.ts
+var labelOf = (note) => note.kind === "endnote" ? `en-${note.number}` : note.number;
+function layout(document, lists) {
+  const { paragraphs } = document;
+  const out = { flow: [], notes: [], listed: new Set, detached: new Set, empty: 0 };
+  let waiting = [];
+  let open;
+  for (const [index, paragraph] of paragraphs.entries()) {
+    if (paragraph.note === undefined) {
+      out.empty += waiting.length;
+      open = undefined;
+      waiting = (paragraph.noteRefs ?? []).map((r) => ({ kind: r.location, number: r.note, referrer: index }));
+      out.flow.push(index);
+      if (paragraph.location === "body" && lists.some((l) => index >= l.start && index < l.end && (index === l.start || !l.subheadings.includes(index)))) {
+        out.listed.add(index);
+      }
+      continue;
+    }
+    const fits = (n) => n.number === paragraph.note && (paragraph.location === n.kind || paragraph.location === "table" || paragraph.location === "caption");
+    if (!open || !fits(open)) {
+      const next = waiting.findIndex(fits);
+      if (next < 0)
+        throw new Error(`paragraph ${index} is in a note that nothing before it refers to`);
+      out.empty += next;
+      const [found] = waiting.splice(0, next + 1).slice(-1);
+      open = { ...found, paragraphs: [] };
+      out.notes.push(open);
+    }
+    open.paragraphs.push(index);
+  }
+  out.empty += waiting.length;
+  for (const note of out.notes) {
+    if (out.listed.has(note.referrer) || paragraphs[note.referrer].location === "table")
+      out.detached.add(note);
+  }
+  return out;
+}
+function forMatching(document, found) {
+  const detached = new Set([...found.detached].flatMap((n) => n.paragraphs));
+  return { ...document, paragraphs: document.paragraphs.map((p, i) => detached.has(i) ? { ...p, location: "table" } : p) };
+}
+function proseBlock(paragraph, marked, known) {
+  const cuts = [...marked].sort((a, b) => a.bracket.start - b.bracket.start);
+  let text = "";
+  let from = 0;
+  for (const cut of cuts) {
+    text += paragraph.text.slice(from, cut.bracket.start);
+    from = cut.bracket.end;
+  }
+  text += paragraph.text.slice(from);
+  const moved = (at) => at - cuts.reduce((gone, c) => gone + Math.max(0, Math.min(at, c.bracket.end) - c.bracket.start), 0);
+  const events = [
+    ...cuts.map((c) => ({ offset: moved(c.bracket.start), typed: c.bracket.start, rank: 1, cluster: c.items })),
+    ...(paragraph.noteRefs ?? []).flatMap((r) => {
+      const label = labelOf({ kind: r.location, number: r.note });
+      return known(label) ? [{ offset: moved(r.at), typed: r.at, rank: 0, marker: label }] : [];
+    })
+  ].sort((a, b) => a.offset - b.offset || a.typed - b.typed || a.rank - b.rank);
+  const tidied = tidy(text, events.map((e) => e.offset));
+  if (tidied.text === "" && events.length === 0)
+    return;
+  const level = paragraph.location === "body" && paragraph.headingLevel !== undefined && tidied.text !== "" ? Math.min(4, paragraph.headingLevel) : undefined;
+  return {
+    kind: "text",
+    text: tidied.text,
+    ...level !== undefined ? { level } : {},
+    events: events.map((e, n) => ("cluster" in e) ? { at: tidied.offsets[n], cluster: e.cluster } : { at: tidied.offsets[n], marker: e.marker })
+  };
+}
+function tableLines(paragraphs) {
+  const rows = new Map;
+  for (const paragraph of paragraphs) {
+    const at = paragraph.table ?? { table: 0, row: 0, cell: 0 };
+    const row = `${at.table}.${at.row}`;
+    const cells = rows.get(row) ?? new Map;
+    rows.set(row, cells);
+    cells.set(at.cell, [...cells.get(at.cell) ?? [], paragraph.text.replace(/\s+/g, " ").trim()]);
+  }
+  return [...rows.values()].map((cells) => `| ${[...cells.values()].map((c) => c.join(" ")).join(" | ")} |`);
+}
+function planChapter(document, found, marked, newItemId) {
+  const { paragraphs } = document;
+  const unconverted = [];
+  const keep = (reason, paragraph, lines) => {
+    const id = newItemId();
+    unconverted.push({ id, reason, paragraph, text: lines.join(`
+`) });
+    return { kind: "unconverted", id, lines };
+  };
+  const written = new Map(found.notes.filter((n) => !found.detached.has(n)).map((n) => [labelOf(n), n]));
+  const known = (label) => written.has(label);
+  const blocks = [];
+  const flow = found.flow.filter((i) => !found.listed.has(i));
+  for (let n = 0;n < flow.length; n++) {
+    const index = flow[n];
+    if (paragraphs[index].location === "table") {
+      const run = [index];
+      while (n + 1 < flow.length && paragraphs[flow[n + 1]].location === "table")
+        run.push(flow[++n]);
+      const lines = tableLines(run.map((i) => paragraphs[i]));
+      blocks.push(keep("table", index, lines));
+      continue;
+    }
+    const block = proseBlock(paragraphs[index], marked.get(index) ?? [], known);
+    if (block)
+      blocks.push(block);
+  }
+  for (const note of found.notes.filter((n) => found.detached.has(n))) {
+    blocks.push(keep("note_not_in_text", note.paragraphs[0], note.paragraphs.map((i, n) => `${n === 0 ? `${note.kind} ${note.number}: ` : ""}${paragraphs[i].text.trim()}`)));
+  }
+  const notes = [...written].map(([label, note]) => ({
+    label,
+    blocks: note.paragraphs.flatMap((i) => {
+      const paragraph = paragraphs[i];
+      const { headingLevel: _, ...plain } = paragraph;
+      const block = proseBlock(plain, marked.get(i) ?? [], () => false);
+      return block ? [block] : [];
+    })
+  }));
+  const hollow = new Set(notes.filter((n) => n.blocks.length === 0).map((n) => n.label));
+  const unmarked = (b) => b.kind === "text" ? { ...b, events: b.events.filter((e) => !("marker" in e) || !hollow.has(e.marker)) } : b;
+  return { chapter: { blocks: blocks.map(unmarked), notes: notes.filter((n) => !hollow.has(n.label)) }, unconverted };
+}
+
+// packages/intake/src/takeover.ts
+var TAKEOVER_CODEC = "stemma takeover, Word";
+var TAKEOVER_COVERAGE = [
+  "One Word file becomes one chapter. Chapter divisions inside a file are not detected.",
+  "Italic, bold, links, lists, block quotations, captions, and other Word layout are not carried into the chapter.",
+  "Footnotes and endnotes are read for author-date citations only. Full references, short forms, and ibid. typed in notes are not bound.",
+  "Embedded reference-manager data is not decoded, and no reference library is read.",
+  "Each reference-list entry becomes its own source holding its text, author family names, and year. Nothing is merged, and no title is read.",
+  "Comments, tables, and reported content are not examined for citations.",
+  "Only double quotation marks are read as quotations. A quotation with no marks, such as an indented block, is not read as one."
+];
+
+class RepeatedChapter extends Error {
+  earlier;
+  share;
+  constructor(earlier, share) {
+    super(`repeated_chapter: ${Math.round(share * 100)}% of its ${RUN_WORDS}-word runs occur in the chapters taken over from ${earlier}`);
+    this.earlier = earlier;
+    this.share = share;
+  }
+}
+
+class TakeoverRefused extends Error {
+  paths;
+  constructor(message, paths) {
+    super(message);
+    this.paths = paths;
+  }
+}
+
+class TakeoverDefect extends Error {
+}
+var active3 = (corpus, kind) => corpus.records.filter((f) => f.state === "ok" && f.data?.kind === kind && !isRetired(f.data));
+var toFile = (record) => ({ path: recordPath(String(record.kind), String(record.id)), text: canonical(record) });
+function overlaid(content, files) {
+  const planned = new Map(files.map((f) => [f.path, { path: f.path, bytes: new TextEncoder().encode(f.text) }]));
+  const lay = (list, root) => [
+    ...list.filter((f) => !planned.has(f.path)),
+    ...[...planned.values()].filter((f) => f.path.startsWith(root))
+  ];
+  return loadCorpus({
+    ...content,
+    settings: planned.get("stemma.json") ?? content.settings,
+    records: lay(content.records, "records/"),
+    manuscript: lay(content.manuscript, "manuscript/")
+  });
+}
+function mustBeReadable(corpus) {
+  const unread = corpus.records.filter((f) => f.state !== "ok" && /^records\/(?:imports|intake-items|chapters|sources|citations|round-choices)\//.test(f.path)).map((f) => f.path);
+  const problems = readManuscript(corpus.manuscript).problems.map((p) => p.path);
+  if (unread.length + problems.length > 0) {
+    throw new TakeoverRefused("Some records or chapter files cannot be read, so this file cannot be compared with what was taken over. Run `check`, correct them, and run takeover again.", [...unread, ...problems]);
+  }
+}
+var docxBatches = (corpus) => active3(corpus, "import_batch").filter((b) => b.data.format === "docx").sort((a, b) => String(a.data.created.at).localeCompare(String(b.data.created.at)));
+var statedBytes = (sha, size) => `sha256 ${sha}, ${size} bytes`;
+function positions(reading, found) {
+  const note = new Map(found.notes.flatMap((n) => n.paragraphs.map((i) => [i, `${n.kind} ${n.number}, `])));
+  return (paragraph, start, end) => {
+    const where = reading.document.paragraphs[paragraph]?.location === "table" ? "table, " : "";
+    return `${note.get(paragraph) ?? where}paragraph ${paragraph + 1}${start === undefined ? "" : `, characters ${start}-${end}`}`;
+  };
+}
+function keys(corpus) {
+  const taken = new Set(corpus.records.filter((f) => f.data?.kind === "source").flatMap((f) => citationKeys(f.data)).map((k) => k.toLowerCase()));
+  return (entry, n) => {
+    const plain = (text) => fold2(text).replace(/[^a-z0-9]/g, "");
+    const stem = entry.status === "read" ? `${plain(entry.authors[0]).slice(0, 40) || "ref"}${plain(entry.year)}${entry.suffix}` : `entry${n}`;
+    let key = stem;
+    for (let i = 2;taken.has(key.toLowerCase()); i++)
+      key = `${stem}-${i}`;
+    taken.add(key.toLowerCase());
+    return key;
+  };
+}
+function sourceFields(entry) {
+  if (entry.status !== "read")
+    return {};
+  return {
+    contributions: entry.authors.map((author, i) => ({
+      lid: `a${i + 1}`,
+      role: "author",
+      as_printed: entry.whole ? { literal: author } : { family: author }
+    })),
+    issued: /^\d{4}$/.test(entry.year) ? { edtf: entry.year, as_printed: `${entry.year}${entry.suffix}` } : { literal: `${entry.year}${entry.suffix}` }
+  };
+}
+function asFound(text, bracket) {
+  const narrative = bracket.items.find((i) => i.narrative);
+  if (!narrative)
+    return bracket.text;
+  const first = narrative.whole.split(/[\s,]+/)[0];
+  const from = text.lastIndexOf(first, bracket.start - 1);
+  return from < 0 || bracket.start - from > 400 ? bracket.text : text.slice(from, bracket.end);
+}
+var COUNTED_ONLY = new Set(["metadata", "custom_data"]);
+function planTakeover(request) {
+  const { content, file, actor, token } = request;
+  const corpus = loadCorpus(content);
+  const reading = readWord(file.name, file.bytes, ...request.limits ? [request.limits] : []);
+  mustBeReadable(corpus);
+  const batches = docxBatches(corpus);
+  const name = (b) => String(b.data.original_name);
+  const same = batches.find((b) => b.data.original_sha256 === reading.sha256);
+  if (same)
+    return { status: "already", batch: idOf(same), name: name(same) };
+  const found = layout(reading.document, readReferenceLists(reading.document));
+  const document = forMatching(reading.document, found);
+  const result = matchAuthorDate([document]);
+  const fresh = newRuns(reading.document, result.lists);
+  const earlier = takenRuns(corpus, readManuscript(corpus.manuscript));
+  const now = stampTime(request.now);
+  const newId = (kind) => `${KINDS[kind].prefix}${token()}`;
+  const batchId = newId("import_batch");
+  const stamp = (batch) => ({ at: now, by: { ...actor }, import: batch });
+  const record = (kind, fields, id = newId(kind), batch = batchId) => ({ schema: RECORD_SCHEMA, kind, id, created: stamp(batch), ...fields });
+  const item = (category, reason, fields, id) => record("intake_item", { import: batchId, category, reason, ...fields }, id);
+  if (!request.separate) {
+    const named = batches.filter((b) => name(b) === file.name);
+    if (named.length > 0) {
+      const closest = named.reduce((best, b) => shareIn(fresh, earlier.get(idOf(b)) ?? new Set) >= shareIn(fresh, earlier.get(idOf(best)) ?? new Set) ? b : best);
+      const stated = statedBytes(reading.sha256, reading.size);
+      const told = active3(corpus, "intake_item").find((f) => f.data.category === "original_changed" && f.data.as_found === stated);
+      const batch = idOf(closest);
+      if (told)
+        return { status: "change_already_reported", batch, name: file.name, item: idOf(told) };
+      const changed = record("intake_item", { import: batch, category: "original_changed", reason: "original_changed", as_found: stated }, newId("intake_item"), batch);
+      return { status: "changed", files: [toFile(changed)], batch, name: file.name, item: String(changed.id) };
+    }
+    for (const b of batches) {
+      const share = shareIn(fresh, earlier.get(idOf(b)) ?? new Set);
+      if (share >= REPEATED_SHARE)
+        throw new RepeatedChapter(name(b), share);
+    }
+  }
+  const records = [];
+  const at = positions(reading, found);
+  const paragraphs = reading.document.paragraphs;
+  const key = keys(corpus);
+  const sources = new Map;
+  const entryRef = (list, paragraph) => `${list.start}:${paragraph}`;
+  const byParagraph = new Map;
+  let entries = 0;
+  for (const list of result.lists) {
+    for (const entry of list.entries) {
+      const made = { id: newId("source"), key: key(entry, ++entries) };
+      sources.set(entryRef(list, entry.paragraph), made);
+      byParagraph.set(entry.paragraph, made.id);
+      records.push(record("source", {
+        citation_key: made.key,
+        ...sourceFields(entry),
+        as_found: entry.asFound,
+        intake: entry.status === "read" ? "parsed" : "raw",
+        admission: "candidate"
+      }, made.id));
+      records.push(item("ambiguous_reference", entry.status === "read" ? "list_entry" : "list_entry_unread", { as_found: entry.asFound, document_position: at(entry.paragraph), candidates: [made.id] }));
+    }
+  }
+  const sourceAt = (paragraph) => {
+    const list = result.lists.find((l) => paragraph >= l.start && paragraph < l.end);
+    return list ? sources.get(entryRef(list, paragraph)) : undefined;
+  };
+  const marked = new Map;
+  const citations = [];
+  for (const bracket of result.brackets) {
+    const position = at(bracket.paragraph, bracket.start, bracket.end);
+    if (bracket.state === "unlinked") {
+      records.push(item("year_parenthesis", bracket.reason, { as_found: bracket.text, document_position: position }));
+      continue;
+    }
+    const typed = asFound(paragraphs[bracket.paragraph].text, bracket);
+    const items = bracket.items.map((cited, n) => {
+      const id = newId("citation");
+      const source = cited.state === "linked" ? sourceAt(cited.entry.paragraph) : undefined;
+      if (cited.state === "linked" && !source)
+        throw new TakeoverDefect("a linked entry has no source");
+      citations.push({
+        id,
+        position,
+        as_found: typed,
+        ...source ? { source: source.id } : {},
+        ...cited.state === "unresolved" ? { unresolved: { reason: cited.reason, candidates: [...new Set(cited.candidates.flatMap((c) => byParagraph.get(c.paragraph) ?? []))] } } : {}
+      });
+      const prefixed = cited.prefix !== undefined && bracket.items[n - 1]?.part !== cited.part;
+      return {
+        key: source?.key ?? "?",
+        id,
+        ...cited.locator !== undefined ? { locator: { label: "page", value: cited.locator } } : {},
+        ...prefixed ? { prefix: cited.prefix } : {},
+        ...cited.marker !== undefined ? { suffix: cited.marker } : {},
+        ...cited.narrative ? { mode: "suppress-author" } : {}
+      };
+    });
+    marked.set(bracket.paragraph, [...marked.get(bracket.paragraph) ?? [], { bracket, items }]);
+  }
+  const chapterId = newId("chapter");
+  const path = `manuscript/${chapterId}.md`;
+  const planned = planChapter(reading.document, found, marked, () => newId("intake_item"));
+  const written = writeChapter(planned.chapter, () => newId("claim"));
+  const parsed = readManuscript([{ path, bytes: new TextEncoder().encode(written.text) }]);
+  const read = parsed.chapters[0];
+  if (!read)
+    throw new TakeoverDefect(`the chapter written does not read: ${parsed.problems.map((p) => `${p.code} at line ${p.line}: ${p.detail}`).join("; ")}`);
+  const differences = verifyChapter(read, written);
+  if (differences.length > 0)
+    throw new TakeoverDefect(`the chapter written does not read back as meant: ${differences.join("; ")}`);
+  for (const kept of planned.unconverted) {
+    records.push(item("unread_content", kept.reason, { as_found: kept.text, document_position: at(kept.paragraph) }, kept.id));
+  }
+  const spans = new Map(read.claims.flatMap((span) => span.ids.map((id) => [id, span])));
+  const cited = new Map(citations.map((c) => [c.id, c]));
+  const claimsOf = new Map;
+  for (const claim of written.claims) {
+    const text = normalizeSentence(spans.get(claim.id).text);
+    const position = cited.get(claim.items[0] ?? "")?.position ?? "";
+    for (const id of claim.items)
+      claimsOf.set(id, [...claimsOf.get(id) ?? [], claim.id]);
+    records.push(record("claim", {
+      text,
+      role: "claim",
+      chapters: [chapterId],
+      review: { state: "unreviewed" },
+      origins: [{ import: batchId, document_position: position.replace(/, characters \d+-\d+$/, ""), text }]
+    }, claim.id));
+  }
+  const occurrences = new Map(read.citations.map((c) => [c.id, c]));
+  const quoted = new Map;
+  for (const quotation of read.quotations) {
+    const id = quotation.citation?.id;
+    if (id !== undefined && !quoted.has(id))
+      quoted.set(id, quotation.text);
+  }
+  for (const citation of citations) {
+    const occurrence = occurrences.get(citation.id);
+    const sentence = read.sentences[occurrence.sentence];
+    records.push(record("citation", {
+      chapter: chapterId,
+      key: occurrence.key,
+      ...citation.source ? { source: citation.source } : {},
+      ...occurrence.locator ? { locator: { ...occurrence.locator } } : {},
+      ...quoted.has(citation.id) ? { quotation: quoted.get(citation.id) } : {},
+      sentence: { text: sentence.text, sha256: sentence.sha256 },
+      ...claimsOf.has(citation.id) ? { claims: claimsOf.get(citation.id) } : {},
+      as_found: citation.as_found,
+      document_position: citation.position,
+      intake: "parsed"
+    }, citation.id));
+    if (citation.unresolved) {
+      records.push(item("ambiguous_reference", `citation_${citation.unresolved.reason}`, {
+        citation: citation.id,
+        as_found: citation.as_found,
+        document_position: citation.position,
+        ...citation.unresolved.candidates.length > 0 ? { candidates: citation.unresolved.candidates } : {}
+      }));
+    }
+  }
+  const citing = new Set(result.brackets.filter((b) => b.state !== "unlinked").map((b) => b.paragraph));
+  let unclassified = 0;
+  for (const note of found.notes.filter((n) => !found.detached.has(n))) {
+    if (note.paragraphs.some((i) => citing.has(i)))
+      continue;
+    unclassified++;
+    records.push(item("unclassified_note", "note_without_author_date", {
+      as_found: note.paragraphs.map((i) => paragraphs[i].text.trim()).join(`
+`),
+      document_position: at(note.paragraphs[0])
+    }));
+  }
+  const placeOf = (place) => place.paragraph !== undefined ? at(place.paragraph, place.start, place.end) : place.after !== undefined && place.part === "word/document.xml" ? `after paragraph ${place.after}` : `${place.part} ${place.path}`;
+  for (const comment of reading.comments) {
+    records.push(item("unread_content", "comment", {
+      as_found: [comment.author ? `${comment.author}: ` : "", comment.text, comment.anchoredText ? `
+(on: ${comment.anchoredText})` : ""].join(""),
+      document_position: comment.from ? placeOf(comment.from) : "no place in the text"
+    }));
+  }
+  for (const field of reading.fields.filter((f) => f.kind !== "other")) {
+    records.push(item("unread_content", "reference_field", {
+      as_found: `${field.kind.replaceAll("_", " ")} ${field.form.replaceAll("_", " ")}`,
+      document_position: placeOf(field.from)
+    }));
+  }
+  const counted = new Map;
+  for (const reported of reading.items) {
+    if (!/\S/.test(reported.text) || COUNTED_ONLY.has(reported.kind)) {
+      counted.set(reported.kind, (counted.get(reported.kind) ?? 0) + 1);
+      continue;
+    }
+    records.push(item("unread_content", reported.kind, { as_found: reported.text, document_position: placeOf(reported.place) }));
+  }
+  const notConverted = [
+    "character formatting such as italic and bold",
+    ...[...counted].sort().map(([kind, n]) => `${kind.replaceAll("_", " ")}: ${n}, not copied`),
+    ...reading.parts.filter((p) => p.disposition === "not_read").map((p) => `part not read: ${p.name}`),
+    ...paragraphs.some((p) => p.location === "caption") ? ["caption styling; captions are ordinary paragraphs"] : [],
+    ...paragraphs.some((p) => (p.headingLevel ?? 0) > 4) ? ["heading levels below 4, written as level 4"] : [],
+    ...found.empty > 0 ? [`notes with no text, whose markers are dropped: ${found.empty}`] : []
+  ];
+  const title = paragraphs.find((p) => p.note === undefined && p.location === "body" && p.headingLevel === 1)?.text.replace(/\s+/g, " ").trim() || file.name.replace(/\.docx$/i, "");
+  const order = Math.max(0, ...active3(corpus, "chapter").map((c) => Number(c.data.order) || 0)) + 1;
+  records.push(record("chapter", { title, order, matter: "body", manuscript_path: path }, chapterId));
+  records.push(record("import_batch", {
+    format: "docx",
+    codec: { name: TAKEOVER_CODEC, version: request.version },
+    original_name: file.name,
+    original_sha256: reading.sha256,
+    size: reading.size,
+    entry_count: entries,
+    losses: notConverted.map((note, i) => ({ path: `docx/${i + 1}`, class: "unrepresented", note })),
+    ...request.separate ? { separate: true } : {}
+  }, batchId));
+  const settings = { ...corpus.settings.data };
+  if (sources.size > 0) {
+    const listed = Array.isArray(settings.bibliography_include) ? settings.bibliography_include : [];
+    settings.bibliography_include = [...listed, ...[...sources.values()].map((s) => s.id)];
+  }
+  const files = [
+    ...records.map(toFile),
+    { path, text: written.text },
+    ...sources.size > 0 ? [{ path: "stemma.json", text: canonical(settings) }] : []
+  ];
+  const staged = overlaid(content, files);
+  const added = new Set(files.map((f) => f.path));
+  const had = new Set(validateFiles(corpus, new Set(["stemma.json"])).map((r) => r.finding_key));
+  const broken = [
+    ...validateFiles(staged, added),
+    ...manuscriptFileResults(staged).filter((r) => r.subject === path)
+  ].filter((r) => r.open && !had.has(r.finding_key));
+  if (broken.length > 0) {
+    throw new TakeoverDefect(`the records to be written break a rule: ${[...new Set(broken.map((r) => `${r.check} ${r.reason_code ?? ""} ${r.evidence.map((e) => `${e.name}=${e.name === "file" || e.name === "problem" || e.name === "field" ? e.value : "\u2026"}`).join(" ")}`))].slice(0, 5).join("; ")}`);
+  }
+  const noteKinds = (kind) => found.notes.filter((n) => n.kind === kind).length;
+  const linkedTo = (flag) => {
+    const flagged = new Set(result.lists.flatMap((l) => l.entries.filter((e) => e.flags.includes(flag)).map((e) => e.paragraph)));
+    return result.brackets.flatMap((b) => b.state === "unlinked" ? [] : b.items).filter((i) => i.state === "linked" && flagged.has(i.entry.paragraph)).length;
+  };
+  return {
+    status: "imported",
+    files,
+    report: {
+      schema: "stemma.intake-report/0",
+      body: {
+        batch: batchId,
+        original: { name: file.name, sha256: reading.sha256, size: reading.size, support: reading.support },
+        chapter: { id: chapterId, path, title, division: "one Word file is one chapter" },
+        counts: {
+          footnotes: noteKinds("footnote"),
+          endnotes: noteKinds("endnote"),
+          citations: citations.length,
+          bound: citations.filter((c) => c.source).length,
+          ambiguous: citations.filter((c) => c.unresolved).length,
+          unclassified,
+          sources: sources.size,
+          claims: written.claims.length,
+          intake_items: records.filter((r) => r.kind === "intake_item").length,
+          quotations: { attributed: read.quotations.filter((q) => q.citation).length, unattributed: read.quotations.filter((q) => !q.citation).length }
+        },
+        author_date: { ...result.counts, profile: result.profile, unpaired_brackets: result.unpaired.length },
+        reference_lists: result.lists.map((l) => ({
+          title: l.title,
+          paragraph: l.start + 1,
+          entries: l.entries.length,
+          read: l.entries.filter((e) => e.status === "read").length,
+          unread: l.entries.filter((e) => e.status === "unread").length
+        })),
+        look_at: {
+          with_working_marker: result.brackets.flatMap((b) => b.state === "unlinked" ? [] : b.items).filter((i) => i.state === "linked" && i.marker !== undefined).length,
+          to_entries_with_a_bracketed_note: linkedTo("bracketed_note"),
+          to_entries_with_a_long_surname_form: linkedTo("long_surname_form")
+        },
+        takeover: openTakeover(staged, batchId),
+        comments: reading.comments.length,
+        tracked_changes: reading.revisions.length,
+        not_converted: notConverted,
+        revision_view: reading.revisionView,
+        coverage: [...reading.coverage, ...TAKEOVER_COVERAGE]
+      }
+    }
+  };
+}
+// packages/cli/src/takeover.ts
+var SOFTWARE = { kind: "software", name: "stemma takeover" };
+var notYet = (what) => new CommandError(2, "not_implemented", `${what} is not implemented in this version. Nothing was done.`);
+function takeover(options, named) {
+  const [file] = named;
+  if (!file || named.length > 1)
+    throw usageError("takeover needs one Word file: takeover <file.docx>. Run it once for each file of a manuscript.");
+  if (options.library)
+    throw notYet("Reading a reference library at takeover (--library)");
+  if (options.again)
+    throw notYet("Running takeover again on the same file (--again)");
+  const root = requireProject(options);
+  openCorpus(root);
+  const path = resolve4(root, file);
+  try {
+    const stat = statSync4(path);
+    if (stat.isFile() && stat.size > WORD_LIMITS.file_bytes) {
+      throw new CommandError(5, "input_limit", `The file is over the size limit of ${WORD_LIMITS.file_bytes / 1048576} MiB. Nothing was written.`);
+    }
+  } catch (error) {
+    if (error instanceof CommandError)
+      throw error;
+  }
+  const bytes = namedFile(root, file, WORD_LIMITS.file_bytes);
+  if (Buffer.from(bytes.subarray(0, 5)).toString("latin1") === "%PDF-")
+    throw notYet("Takeover of a PDF manuscript");
+  const actor = actorOf(options) ?? SOFTWARE;
+  const digest = sha256(bytes);
+  const name = basename2(path);
+  const plan = withWriteLock(root, () => {
+    const content = readProject(root);
+    try {
+      const made = planTakeover({
+        content,
+        file: { name, bytes },
+        actor,
+        now: new Date,
+        token: randomToken,
+        version: VERSION,
+        ...options.separate ? { separate: true } : {}
+      });
+      if (made.status === "imported" || made.status === "changed") {
+        const settings = content.settings.bytes;
+        writeStaged(root, made.files, new Map(made.files.some((f) => f.path === "stemma.json") ? [["stemma.json", Buffer.from(settings)]] : []));
+      }
+      return made;
+    } catch (error) {
+      if (error instanceof WordError) {
+        throw new CommandError(error.code === "docx_unreadable" ? 3 : 5, error.code, `${error.message} Nothing was written.`, [file]);
+      }
+      if (error instanceof RepeatedChapter) {
+        throw new CommandError(5, "repeated_chapter", `Nothing was written. ${Math.round(error.share * 100)}% of this file's runs of 12 words are already in the chapters taken over from ${error.earlier}. Take one file for each chapter. If this is a revision of that file under another name, Stemma does not apply revisions, and --separate would add it as a second chapter. Pass --separate only for a different text.`, [file]);
+      }
+      if (error instanceof TakeoverRefused)
+        throw new CommandError(3, "project_unreadable", `${error.message} Nothing was written.`, error.paths);
+      if (error instanceof TakeoverDefect) {
+        throw new CommandError(70, "takeover_defect", `Takeover could not make a sound copy of this file, so nothing was written. This is a Stemma defect: ${error.message}`, [file]);
+      }
+      throw error;
+    }
+  });
+  if (sha256(namedFile(root, file, WORD_LIMITS.file_bytes)) !== digest) {
+    throw new CommandError(5, "stale_input", "The original changed while it was being taken over. What was written reflects the file as it was first read.", [file]);
+  }
+  if (plan.status === "already") {
+    emit(options, plan, `${name} was already taken over, as ${plan.name} (${plan.batch}). Nothing was written.
+`);
+    return 0;
+  }
+  if (plan.status === "changed" || plan.status === "change_already_reported") {
+    const said = plan.status === "changed" ? "Saved one item saying so" : "An earlier run saved an item saying so";
+    emit(options, { status: plan.status, batch: plan.batch, item: plan.item }, `${name} has changed since it was taken over (${plan.batch}). The change is not applied: no chapter or citation was changed. ${said}: ${plan.item}.
+Keep working in the Stemma copy under manuscript/, or pass --separate if this is a different text with the same name.
+`);
+    return 1;
+  }
+  return report2(options, root, plan.report);
+}
+function report2(options, root, made) {
+  const path = `.stemma/reports/intake-${made.body.batch}.json`;
+  writeProjectFile(root, path, canonical(made));
+  emit(options, made, `${renderTakeover(made.body)}
+Full intake report: ${join6(root, path)}
+`);
+  return made.body.takeover.groups.length > 0 ? 1 : 0;
+}
+
 // packages/cli/src/enrich.ts
-import { resolve as resolve4 } from "path";
+import { resolve as resolve5 } from "path";
 var TIME2 = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/;
 function sourceCapture(options, file) {
   if (!file)
@@ -33828,7 +37019,7 @@ function sourceCapture(options, file) {
     throw usageError("source capture records when you got the original and does not guess it: give --acquired-at, for example 2026-01-05T09:58:00Z.");
   }
   const root = requireProject(options);
-  const original = readOriginal(resolve4(root, file), LIMITS.input_bytes);
+  const original = readOriginal(resolve5(root, file), LIMITS.input_bytes);
   const plan = planCapture(openCorpus(root), {
     original,
     retrieved_at: options["acquired-at"],
@@ -33974,17 +37165,17 @@ function sourceHistoryCommand(options, name) {
 }
 
 // packages/cli/src/excerpt.ts
-import { readFileSync as readFileSync8 } from "fs";
-import { join as join10 } from "path";
+import { readFileSync as readFileSync9 } from "fs";
+import { join as join12 } from "path";
 
 // packages/cli/src/sources.ts
-import { createHash as createHash7 } from "crypto";
-import { writeFileSync as writeFileSync6 } from "fs";
-import { resolve as resolve6 } from "path";
+import { createHash as createHash8 } from "crypto";
+import { writeFileSync as writeFileSync7 } from "fs";
+import { resolve as resolve7 } from "path";
 
 // packages/cli/src/browse.ts
-import { existsSync as existsSync3, readFileSync as readFileSync7 } from "fs";
-import { join as join9 } from "path";
+import { existsSync as existsSync4, readFileSync as readFileSync8 } from "fs";
+import { join as join11 } from "path";
 
 // packages/server/src/agent.ts
 var AGENT_LIMITS = { hits: 20, defaultHits: 10, label: 200, context: 300, quoted: 2000, pages: 5, passages: 20, sentence: 500, why: 600, value: 200 };
@@ -34001,7 +37192,7 @@ var BOUNDED = new Set(["query", "arras", "search"]);
 var TOO_LARGE = refusal(422, "answer_too_large", "The answer would be larger than the server sends. Ask for less at once; the Search view lists matches a page at a time.");
 var SEARCH_KEYS = new Set(["text", "type", "offset", "limit"]);
 // packages/server/src/highlighter.ts
-import { createHash as createHash3 } from "crypto";
+import { createHash as createHash4 } from "crypto";
 var HIGHLIGHT_LIMITS = { ms: 20000, waiting: 8, memory: 1536 * 1024 * 1024 };
 function createHighlighter(command, limits = {}) {
   const bounds = { ...HIGHLIGHT_LIMITS, ...limits };
@@ -34050,7 +37241,7 @@ function createHighlighter(command, limits = {}) {
     if ("refused" in found)
       return noHighlight(found.refused === "original_changed" ? "changed" : "not_held");
     try {
-      if (createHash3("sha256").update(found.bytes).digest("hex") !== target.sha256)
+      if (createHash4("sha256").update(found.bytes).digest("hex") !== target.sha256)
         return noHighlight("changed");
       return closed ? noHighlight("failed") : await read({ target, bytes: found.bytes, memory: bounds.memory });
     } finally {
@@ -34167,6 +37358,7 @@ function spawnSnapshotProcess(command, root) {
 }
 
 // packages/server/src/http.ts
+var UNREAD2 = new Set(["not_held", "changed", "too_large", "page_count", "unreadable"]);
 var HOST = "127.0.0.1";
 var LIMITS2 = { headerBytes: 16 * 1024, bodyBytes: 64 * 1024, requestMs: 1e4, connections: 64 };
 var REQUEST_HEADER = "x-stemma-request";
@@ -34383,11 +37575,12 @@ async function listen(options) {
     if ("highlight" in result)
       return answered(result.highlight);
     const { target } = result;
+    const kept = (made) => target.refused && made.state === "none" && UNREAD2.has(made.reason) ? noHighlight(target.refused) : made;
     if (target.size > originalLimits.bytes)
-      return answered(noHighlight("too_large"));
+      return answered(kept(noHighlight("too_large")));
     if (!options.highlighter)
-      return answered(noHighlight("failed"));
-    return answered(await options.highlighter.place(target, async () => {
+      return answered(kept(noHighlight("failed")));
+    const placed = await options.highlighter.place(target, async () => {
       const release = await hold();
       if (response.destroyed || !options.originals) {
         release();
@@ -34403,7 +37596,8 @@ async function listen(options) {
         release();
         throw error;
       }
-    }, () => response.destroyed));
+    }, () => response.destroyed);
+    return answered(kept(placed));
   }
   async function respond(url, text, response) {
     let body;
@@ -34467,9 +37661,9 @@ async function listen(options) {
 }
 // packages/server/src/launch.ts
 import { spawn } from "child_process";
-import { chmodSync, mkdtempSync, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "fs";
+import { chmodSync, mkdtempSync, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "fs";
 import { tmpdir } from "os";
-import { join as join5 } from "path";
+import { join as join7 } from "path";
 var LAUNCH_NAME = "open-stemma.html";
 var LAUNCH_ROUTE = /^explore\/stemma\/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+\/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+$/;
 var encodePart = (part) => encodeURIComponent(part).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -34482,11 +37676,11 @@ function recordRoute(type, key) {
 function writeLaunchFile(address, code, parent = tmpdir(), route) {
   if (route !== undefined && !LAUNCH_ROUTE.test(route))
     throw new Error("Not a record route.");
-  const directory = mkdtempSync(join5(parent, "stemma-browse-"));
+  const directory = mkdtempSync(join7(parent, "stemma-browse-"));
   chmodSync(directory, 448);
-  const path = join5(directory, LAUNCH_NAME);
+  const path = join7(directory, LAUNCH_NAME);
   const target = `${address}#code=${code}${route === undefined ? "" : `&amp;to=${route}`}`;
-  writeFileSync4(path, [
+  writeFileSync5(path, [
     "<!doctype html>",
     '<meta charset="utf-8">',
     '<meta name="referrer" content="no-referrer">',
@@ -34497,7 +37691,7 @@ function writeLaunchFile(address, code, parent = tmpdir(), route) {
   ].join(`
 `), { mode: 384, flag: "wx" });
   chmodSync(path, 384);
-  return { path, remove: () => rmSync4(directory, { recursive: true, force: true }) };
+  return { path, remove: () => rmSync5(directory, { recursive: true, force: true }) };
 }
 function openerCommand(platform, path) {
   if (platform === "darwin")
@@ -34521,21 +37715,21 @@ function openInBrowser(path, platform = process.platform, waitMs = 3000) {
   });
 }
 // packages/server/src/lock.ts
-import { createHash as createHash4, randomBytes as randomBytes3 } from "crypto";
-import { chmodSync as chmodSync2, linkSync, lstatSync as lstatSync4, mkdirSync as mkdirSync4, readFileSync as readFileSync5, realpathSync as realpathSync3, renameSync as renameSync4, rmSync as rmSync5, utimesSync, writeFileSync as writeFileSync5 } from "fs";
+import { createHash as createHash5, randomBytes as randomBytes3 } from "crypto";
+import { chmodSync as chmodSync2, linkSync, lstatSync as lstatSync4, mkdirSync as mkdirSync5, readFileSync as readFileSync6, realpathSync as realpathSync3, renameSync as renameSync5, rmSync as rmSync6, utimesSync, writeFileSync as writeFileSync6 } from "fs";
 import { tmpdir as tmpdir2 } from "os";
-import { join as join6 } from "path";
+import { join as join8 } from "path";
 var LOCK_TIMES = { touchMs: 1e4, staleMs: 90000 };
-var lockDirectory = (data = process.env.STEMMA_DATA) => data || join6(tmpdir2(), `stemma-${process.getuid?.() ?? "user"}`);
+var lockDirectory = (data = process.env.STEMMA_DATA) => data || join8(tmpdir2(), `stemma-${process.getuid?.() ?? "user"}`);
 function lockPath(directory, project) {
-  return join6(directory, "serve", `${createHash4("sha256").update(realpathSync3(project)).digest("hex")}.json`);
+  return join8(directory, "serve", `${createHash5("sha256").update(realpathSync3(project)).digest("hex")}.json`);
 }
 function read(path) {
   try {
     const stat = lstatSync4(path);
     if (!stat.isFile() || stat.size > 4096)
       return { text: "", by: undefined, mtimeMs: 0 };
-    const text = readFileSync5(path, "utf8");
+    const text = readFileSync6(path, "utf8");
     let by;
     try {
       const { pid, address, project, started } = JSON.parse(text);
@@ -34568,14 +37762,14 @@ function lockHolder(directory, project, times = LOCK_TIMES) {
 }
 function takeLock(directory, project, times = LOCK_TIMES) {
   const path = lockPath(directory, project);
-  mkdirSync4(join6(directory, "serve"), { recursive: true, mode: 448 });
+  mkdirSync5(join8(directory, "serve"), { recursive: true, mode: 448 });
   const mark = randomBytes3(16).toString("base64url");
   const content = { pid: process.pid, project, started: new Date().toISOString(), holder: mark };
   const text = () => `${JSON.stringify(content)}
 `;
   const create = () => {
     try {
-      writeFileSync5(path, text(), { flag: "wx", mode: 384 });
+      writeFileSync6(path, text(), { flag: "wx", mode: 384 });
       chmodSync2(path, 384);
       return true;
     } catch (error) {
@@ -34602,12 +37796,12 @@ function takeLock(directory, project, times = LOCK_TIMES) {
         serving(address) {
           content.address = address;
           if (ours())
-            writeFileSync5(path, text(), { mode: 384 });
+            writeFileSync6(path, text(), { mode: 384 });
         },
         release() {
           clearInterval(timer);
           if (ours())
-            rmSync5(path, { force: true });
+            rmSync6(path, { force: true });
         }
       };
     }
@@ -34618,7 +37812,7 @@ function takeLock(directory, project, times = LOCK_TIMES) {
       return { held: false, by: found.by };
     const aside = `${path}.${randomBytes3(6).toString("hex")}`;
     try {
-      renameSync4(path, aside);
+      renameSync5(path, aside);
     } catch {
       continue;
     }
@@ -34628,7 +37822,7 @@ function takeLock(directory, project, times = LOCK_TIMES) {
         linkSync(aside, path);
       } catch {}
     }
-    rmSync5(aside, { force: true, recursive: true });
+    rmSync6(aside, { force: true, recursive: true });
   }
   return { held: false, by: read(path)?.by };
 }
@@ -34817,10 +38011,10 @@ async function serveMcp(options) {
   over = true;
 }
 // packages/server/src/originals.ts
-import { createHash as createHash5 } from "crypto";
+import { createHash as createHash6 } from "crypto";
 import { constants as constants2 } from "fs";
 import { lstat as lstat2, open, opendir, realpath } from "fs/promises";
-import { basename as basename2, dirname as dirname3, join as join7, relative as relative3, resolve as resolve5, sep as sep3 } from "path";
+import { basename as basename3, dirname as dirname4, join as join9, relative as relative3, resolve as resolve6, sep as sep3 } from "path";
 var ORIGINAL_SEARCH = { entries: 1e5 };
 var lstatOf = (path) => lstat2(path).catch(() => {
   return;
@@ -34829,13 +38023,13 @@ async function originalPlaces(base, named) {
   const places = [];
   const warnings = [];
   for (const given of named) {
-    const path = resolve5(base, given);
+    const path = resolve6(base, given);
     const stat = await lstatOf(path);
     const why = !stat ? "there is nothing there that can be read" : stat.isSymbolicLink() ? "it is a symbolic link, which is not followed; name the folder or file itself" : !stat.isDirectory() && !stat.isFile() ? "it is neither a folder nor a file" : undefined;
     if (why)
       warnings.push(`Originals are not looked for in ${path}: ${why}.`);
     else
-      places.push(join7(await realpath(dirname3(path)).catch(() => dirname3(path)), basename2(path)));
+      places.push(join9(await realpath(dirname4(path)).catch(() => dirname4(path)), basename3(path)));
   }
   return { places, warnings };
 }
@@ -34862,7 +38056,7 @@ async function readExact(path, sha256, size) {
     if (have !== size)
       return "other";
     const bytes = buffer.subarray(0, size);
-    return createHash5("sha256").update(bytes).digest("hex") === sha256 ? bytes : "other";
+    return createHash6("sha256").update(bytes).digest("hex") === sha256 ? bytes : "other";
   } catch {
     return;
   } finally {
@@ -34872,7 +38066,7 @@ async function readExact(path, sha256, size) {
 async function plain(base, path) {
   let at = base;
   for (const step of ["", ...relative3(base, path).split(sep3).filter(Boolean)]) {
-    at = step === "" ? base : join7(at, step);
+    at = step === "" ? base : join9(at, step);
     const stat = await lstatOf(at);
     if (!stat || stat.isSymbolicLink())
       return false;
@@ -34904,7 +38098,7 @@ async function* candidates(places, size, most) {
         continue;
       }
       for (const name of names.sort())
-        queue.push(join7(path, name));
+        queue.push(join9(path, name));
     }
   }
 }
@@ -34915,8 +38109,8 @@ function createOriginals(root, places, search = ORIGINAL_SEARCH) {
       if (!/^[0-9a-f]{64}$/.test(sha256))
         return { refused: "original_not_held" };
       let other = false;
-      const store = join7(root, ".stemma");
-      const cached = join7(store, "originals", sha256);
+      const store = join9(root, ".stemma");
+      const cached = join9(store, "originals", sha256);
       if (await plain(store, cached)) {
         const got = await readExact(cached, sha256, size);
         if (typeof got === "object")
@@ -34943,8 +38137,8 @@ function createOriginals(root, places, search = ORIGINAL_SEARCH) {
   };
 }
 // packages/server/src/pdf-assets.ts
-import { readdirSync as readdirSync3, readFileSync as readFileSync6 } from "fs";
-import { join as join8 } from "path";
+import { readdirSync as readdirSync3, readFileSync as readFileSync7 } from "fs";
+import { join as join10 } from "path";
 var PDF_SCRIPTS = {
   "/pdf-worker.js": "pdf-worker.js",
   "/pdfjs/pdf.worker.min.js": "pdf.worker.min.js",
@@ -34952,13 +38146,13 @@ var PDF_SCRIPTS = {
   "/pdfjs/jbig2_nowasm_fallback.js": "jbig2_nowasm_fallback.js"
 };
 function pdfData(directory) {
-  return new Map(["cmaps", "standard_fonts"].flatMap((folder) => readdirSync3(join8(directory, folder)).filter((name) => !name.startsWith("LICENSE")).map((name) => [`${folder}/${name}`, readFileSync6(join8(directory, folder, name))])));
+  return new Map(["cmaps", "standard_fonts"].flatMap((folder) => readdirSync3(join10(directory, folder)).filter((name) => !name.startsWith("LICENSE")).map((name) => [`${folder}/${name}`, readFileSync7(join10(directory, folder, name))])));
 }
 // packages/server/src/session.ts
-import { createHash as createHash6, createHmac, randomBytes as randomBytes4, timingSafeEqual } from "crypto";
+import { createHash as createHash7, createHmac, randomBytes as randomBytes4, timingSafeEqual } from "crypto";
 var CODE_MINUTES = 10;
 var NONCES = { windowMs: 60000, most: 50000 };
-var sha2562 = (bytes) => createHash6("sha256").update(bytes).digest();
+var sha2562 = (bytes) => createHash7("sha256").update(bytes).digest();
 var hmac = (key, message) => createHmac("sha256", key).update(message).digest();
 function signedWith(key, tags, request) {
   if (!NONCE_SHAPE.test(request.nonce) || !MAC_SHAPE.test(request.mac))
@@ -35179,25 +38373,25 @@ var ASSET_FILES = { html: "index.html", js: "app.js", css: "app.css" };
 var IDLE_MINUTES = 60;
 var fromSource = () => /[\\/]packages[\\/]cli[\\/]src[\\/]browse\.ts$/.test(import.meta.path);
 function shippedPdf(directory) {
-  const scripts = Object.fromEntries(Object.entries(PDF_SCRIPTS).map(([path, file]) => [path, readFileSync7(join9(directory, "explorer-served", file), "utf8")]));
-  return { scripts, data: pdfData(join9(directory, "pdfjs")) };
+  const scripts = Object.fromEntries(Object.entries(PDF_SCRIPTS).map(([path, file]) => [path, readFileSync8(join11(directory, "explorer-served", file), "utf8")]));
+  return { scripts, data: pdfData(join11(directory, "pdfjs")) };
 }
 async function pageAssets() {
-  const shipped = join9(import.meta.dir, "explorer-served");
-  if (existsSync3(shipped)) {
-    const files = Object.fromEntries(Object.entries(ASSET_FILES).map(([name, file]) => [name, readFileSync7(join9(shipped, file), "utf8")]));
+  const shipped = join11(import.meta.dir, "explorer-served");
+  if (existsSync4(shipped)) {
+    const files = Object.fromEntries(Object.entries(ASSET_FILES).map(([name, file]) => [name, readFileSync8(join11(shipped, file), "utf8")]));
     return { ...files, pdf: shippedPdf(import.meta.dir) };
   }
   if (fromSource()) {
-    const builder = join9(import.meta.dir, "../../explorer/build.ts");
+    const builder = join11(import.meta.dir, "../../explorer/build.ts");
     return (await import(builder)).buildServed();
   }
   throw new CommandError(70, "page_template_missing", "This copy of Stemma lacks its served explorer page, so nothing was served. Install Stemma again.", [shipped]);
 }
 var highlightCommand = () => workerCommand("highlight-worker");
 function workerCommand(name = "browse-worker") {
-  const worker = join9(import.meta.dir, `${name}.${fromSource() ? "ts" : "js"}`);
-  if (!existsSync3(worker))
+  const worker = join11(import.meta.dir, `${name}.${fromSource() ? "ts" : "js"}`);
+  if (!existsSync4(worker))
     throw new CommandError(70, "worker_missing", "This copy of Stemma lacks one of its parts, so this was not done. Install Stemma again.", [worker]);
   return [process.execPath, ...ISOLATION_FLAGS, worker];
 }
@@ -35503,8 +38697,8 @@ function proposalText(proposal) {
 async function sourcePages(options, file) {
   if (!file)
     throw usageError("source pages needs an original file.");
-  const base = options.project ? resolve6(options.project) : process.cwd();
-  const original = readOriginal(resolve6(base, file), LIMITS.input_bytes);
+  const base = options.project ? resolve7(options.project) : process.cwd();
+  const original = readOriginal(resolve7(base, file), LIMITS.input_bytes);
   const layer = namedFile(base, options["text-layer"], LIMITS.text_bytes);
   let pages;
   let embedded;
@@ -35518,9 +38712,9 @@ async function sourcePages(options, file) {
   const proposal = proposalFor(pages, embedded, namedFile(base, options["page-numbers"], LIMITS.page_map_bytes));
   let out = "";
   if (options.out) {
-    out = resolve6(base, options.out);
+    out = resolve7(base, options.out);
     try {
-      writeFileSync6(out, canonical(proposal.runs.map((r) => r.segment)), { flag: "wx" });
+      writeFileSync7(out, canonical(proposal.runs.map((r) => r.segment)), { flag: "wx" });
     } catch {
       throw new InvalidInput(`${options.out} could not be written; an existing file is never overwritten.`);
     }
@@ -35668,7 +38862,7 @@ async function sourceConvert(given, files) {
     throw usageError("source convert reads files. To fetch from a web address, list it in an ingest plan.");
   const root = requireProject(given);
   const corpus = openCorpus(root);
-  const originals = [...files, ...given.image ?? []].map((f) => readOriginal(resolve6(root, f), LIMITS.input_bytes));
+  const originals = [...files, ...given.image ?? []].map((f) => readOriginal(resolve7(root, f), LIMITS.input_bytes));
   const options = asCaptured(corpus, given, originals);
   if (!options["acquired-at"] || !TIME2.test(options["acquired-at"])) {
     throw usageError("source convert records when you got the original and does not guess it: give --acquired-at, for example 2026-01-05T09:58:00Z.");
@@ -35787,7 +38981,7 @@ async function sourceVerify(options, id) {
   const actor = requireActor(options, "source verify records who ran the comparison");
   const root = requireProject(options);
   const corpus = openCorpus(root);
-  const original = readOriginal(resolve6(root, options.original), LIMITS.input_bytes);
+  const original = readOriginal(resolve7(root, options.original), LIMITS.input_bytes);
   const done = await reconvert(root, corpus, id, { ...original, name: options.original }, actor);
   if (!done.reconvertible) {
     emit(options, { text: id, original_matches: true, ...done }, "The file is the recorded original: its digest matches. Its text was supplied by a tool or typed, so Stemma cannot make it again; compare it with `source compare` or record a review.\n");
@@ -35828,7 +39022,7 @@ function sourceCompare(options, id) {
     other,
     against: options.against,
     independent: options.independent === true,
-    other_sha256: createHash7("sha256").update(bytes).digest("hex"),
+    other_sha256: createHash8("sha256").update(bytes).digest("hex"),
     tools: [{ name: "stemma-convert", version: CONVERTER_VERSION }],
     actor,
     now: new Date,
@@ -36155,10 +39349,10 @@ function viewText(made, held) {
 `);
 }
 function reportQuotations(root) {
-  const path = join10(root, projectRelative(root, "report/report.json"));
+  const path = join12(root, projectRelative(root, "report/report.json"));
   let spec;
   try {
-    spec = JSON.parse(readFileSync8(path, "utf8"));
+    spec = JSON.parse(readFileSync9(path, "utf8"));
   } catch {
     throw new InvalidInput("report/report.json cannot be read as JSON, so no report quotation can be looked up.");
   }
@@ -36188,8 +39382,8 @@ function excerpt2(options) {
 }
 
 // packages/cli/src/graph.ts
-import { existsSync as existsSync5, readFileSync as readFileSync10 } from "fs";
-import { join as join12, resolve as resolve7 } from "path";
+import { existsSync as existsSync6, readFileSync as readFileSync11 } from "fs";
+import { join as join14, resolve as resolve8 } from "path";
 
 // packages/graph/src/project.ts
 class ExportMappingError extends Error {
@@ -36276,7 +39470,7 @@ var NOT_SEARCHED = new Set([
   "InputDigest"
 ]);
 var RESERVED = new Set(("query mutation subscription entity page ref freshness revision module status json datetime bigint decimal base64 string int float boolean id " + "key type version references consistency createdby createdat updatedby updatedat").split(" "));
-var NAME2 = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+var NAME3 = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 var KEY2 = /^[A-Za-z0-9._:-]{1,128}$/;
 var upper = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 var lower = (s) => s.charAt(0).toLowerCase() + s.slice(1);
@@ -36288,7 +39482,7 @@ function propertyName(path) {
 }
 var relationshipName = (source, path, target) => `${lower(source)}${upper(camel(path))}${target}`;
 function checkName(name) {
-  if (!NAME2.test(name) || RESERVED.has(name.toLowerCase()))
+  if (!NAME3.test(name) || RESERVED.has(name.toLowerCase()))
     throw new ExportMappingError(`arras does not accept the name ${name}.`);
   return name;
 }
@@ -36730,11 +39924,11 @@ var TYPE_LABELS = {
   Agent: ["Agent", "Agents"],
   SourceText: ["Source file", "Source files"]
 };
-var words2 = (name) => {
+var words3 = (name) => {
   const out = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
   return out.charAt(0).toUpperCase() + out.slice(1);
 };
-var short = (text) => text.length <= 60 ? text : `${text.slice(0, 59)}\u2026`;
+var short2 = (text) => text.length <= 60 ? text : `${text.slice(0, 59)}\u2026`;
 var plural = (label) => /(s|x|ch|sh)$/.test(label) ? `${label}es` : /[^aeiou]y$/.test(label) ? `${label.slice(0, -1)}ies` : `${label}s`;
 var jsonText = (value) => canonical(value).replaceAll("<", "\\u003c");
 function moduleDocument(projection, served = false) {
@@ -36801,7 +39995,7 @@ function moduleDocument(projection, served = false) {
     }
   }
   const relationships = projection.relationships.map((r) => {
-    const via = words2(r.path.map((p) => p.replace(/_([a-z])/g, (_, c) => c.toUpperCase())).map((p, i) => i === 0 ? p : p.charAt(0).toUpperCase() + p.slice(1)).join(""));
+    const via = words3(r.path.map((p) => p.replace(/_([a-z])/g, (_, c) => c.toUpperCase())).map((p, i) => i === 0 ? p : p.charAt(0).toUpperCase() + p.slice(1)).join(""));
     return {
       id: r.name,
       name: unique(r.name),
@@ -36814,8 +40008,8 @@ function moduleDocument(projection, served = false) {
       directed: true,
       extensions: {
         "arras.view": {
-          label: short(`${via}: ${typeWords(r.targetType).toLowerCase()}`),
-          inverseLabel: short(`${typeWords(r.sourceType)}, by its ${via.toLowerCase()}`),
+          label: short2(`${via}: ${typeWords(r.targetType).toLowerCase()}`),
+          inverseLabel: short2(`${typeWords(r.sourceType)}, by its ${via.toLowerCase()}`),
           hideWhenEmpty: true
         }
       }
@@ -37051,7 +40245,7 @@ function sourceViewsFile(corpus, projection, cap = SOURCE_VIEWS_CAP, quoted = ne
 var ARRAS_VERSION = "0.8.1";
 var EXPORT_SCHEMA = "stemma.graph-export/0";
 var MANIFEST = "stemma.export.json";
-var PAGE2 = "explorer.html";
+var PAGE3 = "explorer.html";
 var FILES2 = {
   module: "stemma.umf.json",
   graph: "stemma.graph.json",
@@ -37061,7 +40255,7 @@ var FILES2 = {
   manuscript: "stemma.manuscript.json"
 };
 var MEASURED = { entities: 1024, bytes: 7900000 };
-function plainText(bytes) {
+function plainText2(bytes) {
   try {
     return !decodeUtf8(bytes).startsWith("\uFEFF");
   } catch {
@@ -37070,7 +40264,7 @@ function plainText(bytes) {
 }
 function unpinned(corpus) {
   const records = [corpus.settings, ...corpus.records.filter((f) => !f.path.startsWith("sources/"))].filter((f) => f.data !== undefined && f.canonical === false);
-  return [...records, ...corpus.sources.filter((f) => f.bytes && !plainText(f.bytes))];
+  return [...records, ...corpus.sources.filter((f) => f.bytes && !plainText2(f.bytes))];
 }
 function dataIdentity(corpus) {
   const corpus_digest = corpusDigest(corpus);
@@ -37162,7 +40356,7 @@ function exportGraph(corpus, request) {
     { name: FILES2.manuscript, text: manuscript.text }
   ];
   if (request.template !== undefined) {
-    files.push({ name: PAGE2, text: fillPage(request.template, { banner: jsonText(banner()), [MODULE_NAME]: moduleText, graph: graphText, sourceviews: sources.text, manuscript: manuscript.text }) });
+    files.push({ name: PAGE3, text: fillPage(request.template, { banner: jsonText(banner()), [MODULE_NAME]: moduleText, graph: graphText, sourceviews: sources.text, manuscript: manuscript.text }) });
   }
   const manifest = {
     schema: EXPORT_SCHEMA,
@@ -37177,7 +40371,7 @@ function exportOwnFiles(manifestText) {
     const manifest = JSON.parse(manifestText);
     if (manifest.schema !== EXPORT_SCHEMA || !isObject(manifest.files))
       return [];
-    const known = [...Object.values(FILES2), PAGE2];
+    const known = [...Object.values(FILES2), PAGE3];
     return [MANIFEST, ...Object.keys(manifest.files).filter((name) => known.includes(name))];
   } catch {
     return [];
@@ -37198,7 +40392,7 @@ function exportStaleness(manifestText, now, version, read) {
     reasons.add("data_changed");
   if (manifest.exporter?.version !== version)
     reasons.add("exporter_changed");
-  const known = [...Object.values(FILES2), PAGE2];
+  const known = [...Object.values(FILES2), PAGE3];
   for (const [name, expected] of Object.entries(manifest.files)) {
     const bytes = known.includes(name) ? read(name) : undefined;
     if (bytes && sha256(bytes) === expected)
@@ -37447,7 +40641,7 @@ var INHERITED = [
   "collection-number",
   "number-of-volumes"
 ];
-var text2 = (value) => isObject(value) && typeof value.value === "string" ? value.value : typeof value === "string" ? value : undefined;
+var text3 = (value) => isObject(value) && typeof value.value === "string" ? value.value : typeof value === "string" ? value : undefined;
 function dateParts(edtf) {
   const one = (s) => {
     const m = /^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?$/.exec(s);
@@ -37479,7 +40673,7 @@ function own(record) {
   const item = {};
   if (typeof record.type === "string")
     item.type = record.type;
-  const title = text2(record.title);
+  const title = text3(record.title);
   if (title)
     item.title = title;
   Object.assign(item, names(record));
@@ -37496,7 +40690,7 @@ function own(record) {
     }
   }
   for (const b of Array.isArray(record.bib) ? record.bib.filter(isObject) : []) {
-    const value = text2(b.value);
+    const value = text3(b.value);
     if (typeof b.name === "string" && value !== undefined)
       item[b.name] = value;
   }
@@ -44486,6 +47680,34 @@ formats.stemma ??= {
 };
 var markdown = (s) => s.replaceAll(ITALIC_OPEN, "*").replaceAll(ITALIC_CLOSE, "*");
 var hasPrivate = (v) => /[\uE010\uE011\uE020\uE021]/.test(JSON.stringify(v));
+var xml = import_citeproc.default.XmlJSON.prototype;
+var walk2 = xml.getNodesByName;
+var macros = new WeakMap;
+xml.getNodesByName = function(node, name, nameValue, found) {
+  if (name !== "macro" || !nameValue || found || node !== this.dataObj)
+    return walk2.call(this, node, name, nameValue, found);
+  let byName = macros.get(node);
+  if (!byName) {
+    byName = new Map;
+    for (const macro of walk2.call(this, node, name)) {
+      const own = macro.attrs?.name ?? "";
+      byName.set(own, [...byName.get(own) ?? [], macro]);
+    }
+    macros.set(node, byName);
+  }
+  return [...byName.get(nameValue) ?? []];
+};
+var processor = import_citeproc.default;
+processor.setDecorations = (_state, attributes) => {
+  const ret = [];
+  for (const key of processor.FORMAT_KEY_SEQUENCE) {
+    if (attributes[key]) {
+      ret.push([key, attributes[key]]);
+      delete attributes[key];
+    }
+  }
+  return ret;
+};
 var engineFor = (items) => {
   const engine = new import_citeproc.default.Engine({ retrieveLocale: () => locale, retrieveItem: (id) => items[id] }, chicago_notes_bibliography_default, "en-US", true);
   engine.setOutputFormat("stemma");
@@ -44496,18 +47718,16 @@ var formatOne = (engine, id, note, pre) => {
   return markdown(out[1].find((c) => c[2] === `x${note}`)?.[1] ?? "").replace(/\.$/, "");
 };
 function letterDescriber(corpus) {
-  const maker = () => {
-    const items = {};
-    let engine;
-    return (item) => {
-      items[item.id] = item;
-      engine ??= engineFor(items);
-      engine.updateItems([]);
-      return engine;
-    };
+  const items = {};
+  let made;
+  const engineWith = (item) => {
+    items[item.id] = item;
+    made ??= engineFor(items);
+    made.updateItems([]);
+    return made;
   };
-  const fullEngine = maker();
-  const shortEngine = maker();
+  const fullEngine = engineWith;
+  const shortEngine = engineWith;
   const described = new Map;
   return (record) => {
     const own = cslItem(corpus, record);
@@ -44630,7 +47850,7 @@ class ReportError extends Error {
 }
 var QUOTE2 = /\{\{q:([A-Za-z0-9-]+)\}\}/g;
 var NOTE2 = /\[\^([A-Za-z0-9,-]*)(?:\|((?:[^\]{]|\{\{q:[A-Za-z0-9-]+\}\})*))?\]/g;
-var WORD = "[\\p{L}\\p{N}\\p{M}_]";
+var WORD2 = "[\\p{L}\\p{N}\\p{M}_]";
 function pageRange(a, b) {
   if (!/^\d+$/.test(a) || !/^\d+$/.test(b))
     return `${a}\u2013${b}`;
@@ -44686,7 +47906,7 @@ function render2(corpus, texts, spec) {
   let text = pieces.join("");
   const keep = new Set(spec.keep_hyphens ?? []);
   const joined = [];
-  text = text.replace(new RegExp(`(${WORD}+)-\\n(${WORD}+)`, "gu"), (_, a, b) => {
+  text = text.replace(new RegExp(`(${WORD2}+)-\\n(${WORD2}+)`, "gu"), (_, a, b) => {
     const word = `${a}-${b}`;
     if (keep.has(word)) {
       joined.push(`${a}-|${b} kept as ${word}`);
@@ -45018,9 +48238,9 @@ var keyOf2 = (corpus, id) => {
   return typeof record?.citation_key === "string" ? record.citation_key : id;
 };
 // packages/publish/src/typst.ts
-import { createHash as createHash8 } from "crypto";
-import { chmodSync as chmodSync3, existsSync as existsSync4, mkdirSync as mkdirSync5, mkdtempSync as mkdtempSync2, readFileSync as readFileSync9, renameSync as renameSync5, rmSync as rmSync6, writeFileSync as writeFileSync7 } from "fs";
-import { join as join11 } from "path";
+import { createHash as createHash9 } from "crypto";
+import { chmodSync as chmodSync3, existsSync as existsSync5, mkdirSync as mkdirSync6, mkdtempSync as mkdtempSync2, readFileSync as readFileSync10, renameSync as renameSync6, rmSync as rmSync7, writeFileSync as writeFileSync8 } from "fs";
+import { join as join13 } from "path";
 var TYPST_VERSION = "0.15.1";
 var ASSETS2 = {
   "darwin-arm64": { name: "typst-aarch64-apple-darwin", sha256: "48f62ed034aa3a7978309579ac6ca00045e2ef0da73114e8af27cfd8e74dc05a" },
@@ -45041,10 +48261,10 @@ var asset = () => {
 var archiveName = (a) => `${a.name}${process.platform === "win32" ? ".zip" : ".tar.xz"}`;
 function typstPath(data) {
   const a = asset();
-  return join11(data, `typst-${TYPST_VERSION}`, a.name, process.platform === "win32" ? "typst.exe" : "typst");
+  return join13(data, `typst-${TYPST_VERSION}`, a.name, process.platform === "win32" ? "typst.exe" : "typst");
 }
 var versionOf = (path) => {
-  if (!existsSync4(path))
+  if (!existsSync5(path))
     return;
   const done = Bun.spawnSync([path, "--version"], { stdout: "pipe", stderr: "pipe" });
   return done.exitCode === 0 ? done.stdout.toString().trim() : undefined;
@@ -45055,35 +48275,35 @@ async function obtainTypst(data, say) {
   if (ready(path))
     return path;
   const a = asset();
-  const dir = join11(data, `typst-${TYPST_VERSION}`);
-  mkdirSync5(dir, { recursive: true });
-  const work = mkdtempSync2(join11(dir, "download."));
+  const dir = join13(data, `typst-${TYPST_VERSION}`);
+  mkdirSync6(dir, { recursive: true });
+  const work = mkdtempSync2(join13(dir, "download."));
   try {
-    const file = join11(work, archiveName(a));
+    const file = join13(work, archiveName(a));
     const local = process.env.STEMMA_TYPST_ARCHIVE;
     if (local) {
       say(`stemma: one-time setup: unpacking Typst ${TYPST_VERSION} from a local archive into ${dir}.`);
-      writeFileSync7(file, readFileSync9(local));
+      writeFileSync8(file, readFileSync10(local));
     } else {
       const url = `https://github.com/typst/typst/releases/download/v${TYPST_VERSION}/${archiveName(a)}`;
       say(`stemma: one-time setup: fetching Typst ${TYPST_VERSION} (about 20 MB) from ${url} into ${dir}. Nothing outside that directory changes.`);
       const response = await fetch(url, { redirect: "follow" });
       if (!response.ok)
         throw new TypstUnavailable(`The Typst download failed (HTTP ${response.status}). Check the network connection, then run the command again.`);
-      writeFileSync7(file, new Uint8Array(await response.arrayBuffer()));
+      writeFileSync8(file, new Uint8Array(await response.arrayBuffer()));
     }
-    const digest = createHash8("sha256").update(readFileSync9(file)).digest("hex");
+    const digest = createHash9("sha256").update(readFileSync10(file)).digest("hex");
     if (digest !== a.sha256)
       throw new TypstUnavailable("The Typst archive does not match its pinned digest, so nothing was unpacked or run.");
     const unpack = Bun.spawnSync(["tar", "-xf", file, "-C", work], { stdout: "pipe", stderr: "pipe" });
     if (unpack.exitCode !== 0)
       throw new TypstUnavailable(`The Typst archive could not be unpacked with tar: ${unpack.stderr.toString().trim()}`);
-    rmSync6(join11(dir, a.name), { recursive: true, force: true });
-    renameSync5(join11(work, a.name), join11(dir, a.name));
+    rmSync7(join13(dir, a.name), { recursive: true, force: true });
+    renameSync6(join13(work, a.name), join13(dir, a.name));
     if (process.platform !== "win32")
       chmodSync3(path, 493);
   } finally {
-    rmSync6(work, { recursive: true, force: true });
+    rmSync7(work, { recursive: true, force: true });
   }
   if (!ready(path))
     throw new TypstUnavailable(`The fetched Typst does not run on this computer or is not version ${TYPST_VERSION}.`);
@@ -45098,7 +48318,7 @@ function compileTypst(typst, root, input, output) {
 var WITHHELD_PATH = "Withheld: it holds what looks like a path on someone's machine.";
 var LEFT_OUT = "It rests on a record that this export leaves out, being retired or breaking a record rule. `check` says more, and `excerpt` with the quotation's ID shows it in its source where it can.";
 var FILE_FIELDS = new Set(["file", "local-url", "localfile", "pdf", "path"]);
-var words3 = (value) => typeof value === "string" && value !== "";
+var words4 = (value) => typeof value === "string" && value !== "";
 var releasable3 = (value) => isLocalPath(value) ? undefined : value;
 function holdsPath(value, field = "") {
   if (typeof value === "string")
@@ -45110,7 +48330,7 @@ function holdsPath(value, field = "") {
 function wellFormed(entry) {
   const strings = (value) => value === undefined || Array.isArray(value) && value.every((v) => typeof v === "string");
   const optional = (value) => value === undefined || typeof value === "string";
-  return words3(entry.cites) && Array.isArray(entry.passages) && entry.passages.every((p) => isObject(p) && words3(p.passage) && optional(p.join) && optional(p.join_note)) && (entry.corrections === undefined || Array.isArray(entry.corrections) && entry.corrections.every((c) => isObject(c) && words3(c.was) && typeof c.now === "string" && words3(c.by) && words3(c.basis))) && strings(entry.italic) && (entry.italic ?? []).every((word) => word !== "") && strings(entry.keep_hyphens) && optional(entry.checked);
+  return words4(entry.cites) && Array.isArray(entry.passages) && entry.passages.every((p) => isObject(p) && words4(p.passage) && optional(p.join) && optional(p.join_note)) && (entry.corrections === undefined || Array.isArray(entry.corrections) && entry.corrections.every((c) => isObject(c) && words4(c.was) && typeof c.now === "string" && words4(c.by) && words4(c.basis))) && strings(entry.italic) && (entry.italic ?? []).every((word) => word !== "") && strings(entry.keep_hyphens) && optional(entry.checked);
 }
 function manuscriptView(corpus, include, exported) {
   const report = corpus.report;
@@ -45127,7 +48347,7 @@ function manuscriptView(corpus, include, exported) {
   } catch {
     return unavailable(`${report.spec.path} cannot be read as JSON.`);
   }
-  if (!isObject(spec) || !words3(spec.manuscript) || !Array.isArray(spec.quotations)) {
+  if (!isObject(spec) || !words4(spec.manuscript) || !Array.isArray(spec.quotations)) {
     return unavailable(`${report.spec.path} needs "manuscript" (a file name) and "quotations" (a list).`);
   }
   if (!report.template?.bytes)
@@ -45142,7 +48362,7 @@ function manuscriptView(corpus, include, exported) {
   return { ...read2(corpus, spec, template, include, exported), inputs };
 }
 function read2(corpus, spec, template, include, exported) {
-  const listing = spec.quotations.filter((q) => isObject(q) && words3(q.id));
+  const listing = spec.quotations.filter((q) => isObject(q) && words4(q.id));
   const texts = new SourceTexts(corpus);
   const views = new SourceViews(corpus, { quotations: listing });
   const works = {};
@@ -45179,7 +48399,7 @@ function read2(corpus, spec, template, include, exported) {
     const entry = listed[0];
     if (!entry)
       return { shown: { changes: [], view: blank("no_passage", `report.json lists no quotation ${id}.`) } };
-    const cites = listed.every((q) => q.cites === entry.cites) && words3(entry.cites) ? entry.cites : undefined;
+    const cites = listed.every((q) => q.cites === entry.cites) && words4(entry.cites) ? entry.cites : undefined;
     const source = cites === undefined ? undefined : sourceByKey(corpus, cites);
     const cited = source ? String(source.id) : undefined;
     const base = {
@@ -45195,7 +48415,7 @@ function read2(corpus, spec, template, include, exported) {
       return broken("not_exported", LEFT_OUT);
     if (listed.length > 1)
       return broken("citation_differs", `report.json lists the quotation ${say(id)} more than once, so build report refuses it.`);
-    if (Array.isArray(entry.passages) && entry.passages.length === 0 && words3(entry.cites)) {
+    if (Array.isArray(entry.passages) && entry.passages.length === 0 && words4(entry.cites)) {
       return broken("no_passage", "report.json lists no passage for this quotation, so no words of the source are tied to it and nothing is highlighted. Capture the words as a passage and list it.");
     }
     if (!wellFormed(entry))
@@ -45395,11 +48615,11 @@ function read2(corpus, spec, template, include, exported) {
 // packages/cli/src/graph.ts
 var TEMPLATE = "explorer.template.html";
 async function pageTemplate() {
-  const shipped = join12(import.meta.dir, TEMPLATE);
-  if (existsSync5(shipped))
-    return readFileSync10(shipped, "utf8");
+  const shipped = join14(import.meta.dir, TEMPLATE);
+  if (existsSync6(shipped))
+    return readFileSync11(shipped, "utf8");
   if (/[\\/]packages[\\/]cli[\\/]src[\\/]graph\.ts$/.test(import.meta.path)) {
-    const builder = join12(import.meta.dir, "../../explorer/build.ts");
+    const builder = join14(import.meta.dir, "../../explorer/build.ts");
     return (await import(builder)).buildTemplate();
   }
   throw new CommandError(70, "page_template_missing", "This copy of Stemma lacks its explorer page template, so no page was made. Nothing was written. Install Stemma again.", [shipped]);
@@ -45411,7 +48631,7 @@ function audienceOf(options) {
   if (options.audience !== "author")
     throw usageError("--audience is author. A reviewer export is not implemented yet.");
 }
-var outputOf = (root, options) => resolve7(root, options.out ?? "build/graph/author");
+var outputOf = (root, options) => resolve8(root, options.out ?? "build/graph/author");
 var total = (list) => list.reduce((n, one) => n + one.count, 0);
 function manuscriptLines({ manuscript }) {
   if (manuscript.state !== "read")
@@ -45451,7 +48671,7 @@ async function graphExport(options) {
     throw error;
   }
   const out = outputOf(root, options);
-  const names = [...Object.values(FILES2), PAGE2, MANIFEST];
+  const names = [...Object.values(FILES2), PAGE3, MANIFEST];
   try {
     checkOutputDirectory(root, out, names);
   } catch (error) {
@@ -45466,7 +48686,7 @@ async function graphExport(options) {
     throw new CommandError(5, "output_refused", `Nothing was written to ${out}. It already holds ${others.join(", ")}, which no export manifest there lists as an export's own, so Stemma will not overwrite or remove it. Choose another directory with --out, or move what is there.`, [out]);
   }
   if (!options.page)
-    removeOutputFile(out, PAGE2);
+    removeOutputFile(out, PAGE3);
   writeOutputFiles(out, [...made.files].sort((a, b) => Number(b.name === MANIFEST) - Number(a.name === MANIFEST)));
   const { manifest } = made;
   const open = manifest.warnings.some((w) => w.code !== "large_graph" && w.code !== "source_views_cut");
@@ -45478,9 +48698,9 @@ async function graphExport(options) {
     ...manifest.warnings.map((w) => `WARNING ${w.code}: ${w.message}${w.records.length > 0 ? ` ${w.code === "records_left_out" ? "Files" : "Records"}: ${w.records.slice(0, 20).join(", ")}${w.records.length > 20 ? ` and ${w.records.length - 20} more, all listed in ${MANIFEST}` : ""}.` : ""}`),
     ...manuscriptLines(made),
     "These files hold passage text, the text of the source pages that passages lie on, and other record contents, and the report's text when there is one: anyone who is given them can read all of it.",
-    options.page ? `Open ${join12(out, PAGE2)} in a browser. After records change, export again and reload.` : "No page was made; add --page for explorer.html."
+    options.page ? `Open ${join14(out, PAGE3)} in a browser. After records change, export again and reload.` : "No page was made; add --page for explorer.html."
   ];
-  emit(options, { out, ...options.page ? { page: join12(out, PAGE2) } : {}, manifest }, `${lines.join(`
+  emit(options, { out, ...options.page ? { page: join14(out, PAGE3) } : {}, manifest }, `${lines.join(`
 `)}
 `);
   return open ? 1 : 0;
@@ -45513,14 +48733,14 @@ Export again, then reload the page.`;
 }
 
 // packages/cli/src/ingest.ts
-import { dirname as dirname4, resolve as resolve9 } from "path";
-import { createHash as createHash10 } from "crypto";
+import { dirname as dirname5, resolve as resolve10 } from "path";
+import { createHash as createHash11 } from "crypto";
 
 // packages/cli/src/locate.ts
-import { createHash as createHash9 } from "crypto";
-import { statSync as statSync4 } from "fs";
-import { resolve as resolve8 } from "path";
-var digestOf2 = (bytes) => createHash9("sha256").update(bytes).digest("hex");
+import { createHash as createHash10 } from "crypto";
+import { statSync as statSync5 } from "fs";
+import { resolve as resolve9 } from "path";
+var digestOf2 = (bytes) => createHash10("sha256").update(bytes).digest("hex");
 async function ask(url) {
   const response = await fetchBytes(url, USER_AGENT);
   if (response.status !== 200)
@@ -45585,9 +48805,9 @@ async function sourceLocate(options, name) {
   let gave;
   let failed = false;
   if (options.original !== undefined) {
-    const path = resolve8(root, options.original);
+    const path = resolve9(root, options.original);
     try {
-      if (!statSync4(path).isFile())
+      if (!statSync5(path).isFile())
         throw new Error("not a file");
       gave = hashFile(path).sha256;
     } catch {
@@ -45695,12 +48915,12 @@ async function restoreText(root, text, original, entry, base, from) {
 
 // packages/cli/src/ingest.ts
 var list7 = (value) => Array.isArray(value) ? value.filter(isObject) : [];
-var text3 = (value) => typeof value === "string" ? value : undefined;
-var active3 = (corpus, kind) => corpus.records.filter((f) => f.state === "ok" && f.data?.kind === kind && !isRetired(f.data));
+var text4 = (value) => typeof value === "string" ? value : undefined;
+var active4 = (corpus, kind) => corpus.records.filter((f) => f.state === "ok" && f.data?.kind === kind && !isRetired(f.data));
 function planEntries(options, root) {
   if (!options.plan)
     return { entries: [], base: root };
-  const path = resolve9(root, options.plan);
+  const path = resolve10(root, options.plan);
   const bytes = namedFile(root, options.plan, LIMITS.page_map_bytes);
   let value;
   try {
@@ -45710,13 +48930,13 @@ function planEntries(options, root) {
   }
   if (!isObject(value) || !Array.isArray(value.captures))
     throw new InvalidInput('A plan is an object with a "captures" list.');
-  return { entries: list7(value.captures), base: dirname4(path) };
+  return { entries: list7(value.captures), base: dirname5(path) };
 }
 var asOriginal = (bytes, name) => {
   const type = mediaType(bytes, name);
   if (!type)
     throw new InvalidInput(`What was fetched from ${name} is not a kind of file Stemma reads.`);
-  return { bytes, sha256: createHash10("sha256").update(bytes).digest("hex"), size: bytes.length, media_type: type };
+  return { bytes, sha256: createHash11("sha256").update(bytes).digest("hex"), size: bytes.length, media_type: type };
 };
 var during = (work) => work.catch((error) => {
   if (!(error instanceof InvalidInput))
@@ -45726,7 +48946,7 @@ var during = (work) => work.catch((error) => {
 async function ingest(options, check) {
   const actor = requireActor(options, "ingest records who ran it");
   const root = requireProject(options);
-  const places = (options.originals ?? []).map((p) => resolve9(root, p));
+  const places = (options.originals ?? []).map((p) => resolve10(root, p));
   const log = [];
   const say = (line) => {
     log.push(line);
@@ -45738,20 +48958,20 @@ async function ingest(options, check) {
   say("== 1. Capture");
   for (const [n, entry] of entries.entries()) {
     const corpus = openCorpus(root);
-    const source = text3(entry.source);
+    const source = text4(entry.source);
     const record = source ? corpus.byId.get(source)?.data : undefined;
     if (!source || record?.kind !== "source")
       throw usageError(`Plan entry ${n + 1} names no source record in the project.`);
     const label = String(record.citation_key ?? source);
-    const url = text3(entry.url);
-    const upstreams = active3(corpus, "upstream").filter((u) => u.data.source === source);
+    const url = text4(entry.url);
+    const upstreams = active4(corpus, "upstream").filter((u) => u.data.source === source);
     if (url && upstreams.some((u) => u.data.url === url))
       continue;
     let original;
-    let retrieved = text3(entry.retrieved_at);
-    const file = text3(entry.file);
+    let retrieved = text4(entry.retrieved_at);
+    const file = text4(entry.file);
     if (file) {
-      original = readOriginal(resolve9(base, file), LIMITS.input_bytes);
+      original = readOriginal(resolve10(base, file), LIMITS.input_bytes);
       if (!retrieved)
         throw usageError(`Plan entry ${label} gives a file, so it must say when it was retrieved (retrieved_at); that is never guessed.`);
     } else if (url && options.fetch) {
@@ -45776,13 +48996,13 @@ async function ingest(options, check) {
     const auxiliary = [];
     let pageNumbers;
     for (const aux of list7(entry.auxiliary)) {
-      const path = text3(aux.file);
-      if (!path || !text3(aux.url))
+      const path = text4(aux.file);
+      if (!path || !text4(aux.url))
         continue;
       const found = namedFile(base, path, LIMITS.page_map_bytes);
-      auxiliary.push({ role: String(aux.role), url: String(aux.url), sha256: createHash10("sha256").update(found).digest("hex"), size: found.length });
+      auxiliary.push({ role: String(aux.role), url: String(aux.url), sha256: createHash11("sha256").update(found).digest("hex"), size: found.length });
       if (aux.role === "page_numbers")
-        pageNumbers = resolve9(base, path);
+        pageNumbers = resolve10(base, path);
     }
     const id = `${KINDS.upstream.prefix}${randomToken()}`;
     const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
@@ -45798,11 +49018,11 @@ async function ingest(options, check) {
       sha256: original.sha256,
       size: original.size,
       media_type: original.media_type,
-      ...text3(entry.version) ? { version: text3(entry.version) } : {},
+      ...text4(entry.version) ? { version: text4(entry.version) } : {},
       ...Array.isArray(entry.identifiers) ? { identifiers: entry.identifiers } : {},
       ...auxiliary.length > 0 ? { auxiliary } : {},
       ...Array.isArray(entry.lookups) ? { lookups: entry.lookups } : {},
-      ...text3(entry.note) ? { note: text3(entry.note) } : {}
+      ...text4(entry.note) ? { note: text4(entry.note) } : {}
     };
     assertValid("Upstream", "upstream", canonical(upstream));
     cacheOriginal(root, original.bytes, original.sha256);
@@ -45820,13 +49040,13 @@ async function ingest(options, check) {
           format: "json",
           source,
           "acquired-at": retrieved,
-          origin: url ?? text3(convert.obtained_from) ?? "supplied by the author",
-          ...text3(entry.version) ? { "source-version": text3(entry.version) } : {},
-          ...text3(convert.method) ? { method: text3(convert.method) } : {},
-          ...text3(convert.recognition) ? { recognition: text3(convert.recognition) } : {},
-          ...text3(convert.name) ? { name: text3(convert.name) } : {},
-          ...text3(convert.coverage_note) ? { "coverage-note": text3(convert.coverage_note) } : {},
-          ...text3(convert.page_map) ? { "page-map": resolve9(base, text3(convert.page_map)) } : original.media_type === "application/pdf" ? { "auto-pages": true } : {},
+          origin: url ?? text4(convert.obtained_from) ?? "supplied by the author",
+          ...text4(entry.version) ? { "source-version": text4(entry.version) } : {},
+          ...text4(convert.method) ? { method: text4(convert.method) } : {},
+          ...text4(convert.recognition) ? { recognition: text4(convert.recognition) } : {},
+          ...text4(convert.name) ? { name: text4(convert.name) } : {},
+          ...text4(convert.coverage_note) ? { "coverage-note": text4(convert.coverage_note) } : {},
+          ...text4(convert.page_map) ? { "page-map": resolve10(base, text4(convert.page_map)) } : original.media_type === "application/pdf" ? { "auto-pages": true } : {},
           ...pageNumbers ? { "page-numbers": pageNumbers } : {}
         }
       }));
@@ -45835,7 +49055,7 @@ async function ingest(options, check) {
     writeProjectFile(root, recordPath("upstream", id), canonical(upstream));
   }
   say("== 2. Reverify against originals");
-  const upstreams = active3(openCorpus(root), "upstream");
+  const upstreams = active4(openCorpus(root), "upstream");
   let compared = 0;
   let current = 0;
   const unavailable = [];
@@ -45854,7 +49074,7 @@ async function ingest(options, check) {
       say(`  ${label}: the recorded original is in .stemma/originals/ or a place given with --originals, so no address was asked.`);
     const original = path ? { ...readOriginal(path, LIMITS.input_bytes), media_type: String(data.media_type), name: path } : undefined;
     for (const [, loaded] of absent) {
-      const entry = entries.find((e) => e.source === data.source && text3(e.url) === text3(data.url));
+      const entry = entries.find((e) => e.source === data.source && text4(e.url) === text4(data.url));
       if (original) {
         say(`  ${label}: ${(await restoreText(root, loaded, original, entry, base)).said}`);
         continue;
@@ -45912,7 +49132,7 @@ async function ingest(options, check) {
       const identifier = isObject(lookup.identifier) ? lookup.identifier : {};
       const [resolver, scheme, value] = [String(lookup.resolver), String(identifier.scheme), String(identifier.value)];
       const source = String(upstream.data.source);
-      const have = active3(openCorpus(root), "resolution").some((r) => r.data.source === source && r.data.resolver === resolver && isObject(r.data.identifier) && r.data.identifier.value === value);
+      const have = active4(openCorpus(root), "resolution").some((r) => r.data.source === source && r.data.resolver === resolver && isObject(r.data.identifier) && r.data.identifier.value === value);
       if (have && !refresh) {
         saved++;
         continue;
@@ -45941,11 +49161,11 @@ async function ingest(options, check) {
 }
 
 // packages/cli/src/publish.ts
-import { existsSync as existsSync6, mkdirSync as mkdirSync6, readFileSync as readFileSync11, writeFileSync as writeFileSync8 } from "fs";
-import { join as join13, resolve as resolve10 } from "path";
+import { existsSync as existsSync7, mkdirSync as mkdirSync7, readFileSync as readFileSync12, writeFileSync as writeFileSync9 } from "fs";
+import { join as join15, resolve as resolve11 } from "path";
 var readJson2 = (path, what) => {
   try {
-    return JSON.parse(readFileSync11(path, "utf8"));
+    return JSON.parse(readFileSync12(path, "utf8"));
   } catch {
     throw new InvalidInput(`${what} cannot be read as JSON.`);
   }
@@ -45954,7 +49174,7 @@ function citeFormat(options) {
   if (!options.input)
     throw usageError('cite format needs --input <file> (or - for standard input): {"notes": [[{"key": "\u2026", "locator": "\u2026"}], \u2026]}.');
   const root = requireProject(options);
-  const input = readJson2(options.input === "-" ? "/dev/stdin" : resolve10(root, options.input), "The input");
+  const input = readJson2(options.input === "-" ? "/dev/stdin" : resolve11(root, options.input), "The input");
   const notes = isObject(input) && Array.isArray(input.notes) ? input.notes : undefined;
   const clusters = notes?.map((n) => Array.isArray(n) ? n.filter(isObject).map((i) => {
     if (typeof i.key !== "string")
@@ -45981,9 +49201,9 @@ function citeFormat(options) {
 async function buildReportCommand(options, dir) {
   const root = requireProject(options);
   const rel = projectRelative(root, dir ?? "report");
-  const base = join13(root, rel);
-  const specPath = join13(base, "report.json");
-  if (!existsSync6(specPath))
+  const base = join15(root, rel);
+  const specPath = join15(base, "report.json");
+  if (!existsSync7(specPath))
     throw new InvalidInput(`${rel}/report.json does not exist.`);
   const spec = readJson2(specPath, `${rel}/report.json`);
   if (!isObject(spec) || typeof spec.manuscript !== "string" || !Array.isArray(spec.quotations)) {
@@ -45992,7 +49212,7 @@ async function buildReportCommand(options, dir) {
   const corpus = openCorpus(root);
   const settings = corpus.settings.data;
   const include = Array.isArray(settings.bibliography_include) ? settings.bibliography_include.map(String) : [];
-  const template = readFileSync11(join13(base, spec.manuscript), "utf8");
+  const template = readFileSync12(join15(base, spec.manuscript), "utf8");
   let built;
   try {
     built = buildReport(corpus, spec, template, include);
@@ -46010,12 +49230,12 @@ async function buildReportCommand(options, dir) {
     assembly: built.assembly,
     quotations: built.quotations,
     outputs: { "report.md": built.files["report.md"], "report.typ": built.files["report.typ"] },
-    inputs: { spec_sha256: sha256(readFileSync11(specPath)), template_sha256: sha256(template) },
+    inputs: { spec_sha256: sha256(readFileSync12(specPath)), template_sha256: sha256(template) },
     checks: runChecks(corpus, tools()).body
   });
   built.files["evidence.json"] = ledger;
   if (options.check) {
-    const stale = Object.entries(built.files).filter(([name, text]) => !existsSync6(join13(base, name)) || readFileSync11(join13(base, name), "utf8") !== text).map(([n]) => n);
+    const stale = Object.entries(built.files).filter(([name, text]) => !existsSync7(join15(base, name)) || readFileSync12(join15(base, name), "utf8") !== text).map(([n]) => n);
     if (stale.length > 0) {
       emit(options, { stale, problems }, `Out of date: ${stale.map((n) => `${rel}/${n}`).join(", ")}. Run build report ${rel} to rebuild.
 `);
@@ -46028,9 +49248,9 @@ ${problems.join(`
     return problems.length > 0 ? 1 : 0;
   }
   for (const [name, text] of Object.entries(built.files))
-    writeFileSync8(join13(base, name), text);
-  mkdirSync6(join13(base, "build"), { recursive: true });
-  writeFileSync8(join13(base, "build/notes.json"), `${JSON.stringify({ notes: built.notes }, null, 1)}
+    writeFileSync9(join15(base, name), text);
+  mkdirSync7(join15(base, "build"), { recursive: true });
+  writeFileSync9(join15(base, "build/notes.json"), `${JSON.stringify({ notes: built.notes }, null, 1)}
 `);
   const lines = [`Wrote ${Object.keys(built.files).map((n) => `${rel}/${n}`).join(", ")}: ${built.notes.length} notes, about ${built.words} words before the notes.`, ledgerWords(ledger), ...problems];
   if (options.pdf) {
@@ -46040,7 +49260,7 @@ ${problems.join(`
     try {
       const typst = await obtainTypst(data, (line) => process.stderr.write(`${line}
 `));
-      compileTypst(typst, base, join13(base, "report.typ"), join13(base, "report.pdf"));
+      compileTypst(typst, base, join15(base, "report.typ"), join15(base, "report.pdf"));
     } catch (error) {
       if (error instanceof TypstUnavailable)
         throw new CommandError(4, "typst_unavailable", `${error.message} The Markdown and Typst files were written; the PDF was not.`);
@@ -46125,8 +49345,8 @@ function reviewed(options, targets) {
 
 // packages/cli/src/mcp.ts
 import { randomBytes as randomBytes5 } from "crypto";
-import { existsSync as existsSync7 } from "fs";
-import { isAbsolute as isAbsolute3, join as join14, resolve as resolve11 } from "path";
+import { existsSync as existsSync8 } from "fs";
+import { isAbsolute as isAbsolute3, join as join16, resolve as resolve12 } from "path";
 var MCP_BOUNDS = {
   result: 32000,
   readMs: 1e5,
@@ -46179,8 +49399,8 @@ function mcpTools(options) {
   function root() {
     if (!given || given.includes("${") || options.project === undefined && !isAbsolute3(given))
       throw new Refused("no_project", NO_PROJECT_NAMED);
-    const found = findProject(resolve11(given));
-    if (!found || !existsSync7(join14(found, "stemma.json")))
+    const found = findProject(resolve12(given));
+    if (!found || !existsSync8(join16(found, "stemma.json")))
       throw new Refused("no_project", NO_PROJECT);
     return found;
   }
@@ -46537,6 +49757,9 @@ The plugin runs this through its launcher: sh scripts/stemma.sh <data directory>
   passage capture --address <address> --actor <kind>:<name>
   cite format --input <file|->
   build report [<dir>] [--check] [--pdf]
+  takeover <file.docx> [--actor <kind>:<name>] [--separate]
+             take one Word chapter into the project: records, an unverified graph and a Stemma copy;
+             the original is only read. Run once for each file
   record add <kind> --input <file|-> [--actor <kind>:<name>]
   resolve <source id>... --actor <kind>:<name> [--via crossref|internet_archive --identifier <value>]
   validate [paths]
@@ -46565,14 +49788,13 @@ Only ingest --fetch, ingest --refresh-lookups, source locate --fetch and resolve
 Exit codes: 0 done, nothing open; 1 done, findings open; 2 usage or not implemented;
 3 project unreadable; 4 wrong runtime; 5 request not valid; 70 internal error.
 `;
-var NOT_YET = new Set([
+var NOT_YET2 = new Set([
   "migrate",
   "key",
   "rounds",
   "support",
   "import",
   "export",
-  "takeover",
   "index",
   "setup",
   "log",
@@ -46652,6 +49874,9 @@ var OPTIONS = {
   lookup: STRING,
   replace: FLAG,
   from: STRING,
+  separate: FLAG,
+  again: FLAG,
+  library: LIST2,
   url: STRING,
   kind: STRING,
   private: STRING,
@@ -46676,6 +49901,7 @@ var COMMAND_OPTIONS = {
   "source history": [],
   "source locate": ["actor", "url", "kind", "private", "note", "fetch", "original"],
   "source pages": ["text-layer", "page-numbers", "out"],
+  takeover: ["actor", "separate", "again", "library"],
   "source label": ["actor", "page-map"],
   "source seal": ["actor", "note"],
   "source verify": ["actor", "original"],
@@ -46715,7 +49941,7 @@ function version(options) {
 }
 function doctor(options) {
   const flags = Object.fromEntries(ISOLATION_FLAGS.map((f) => [f, process.execArgv.includes(f)]));
-  const root = options.project ? resolve12(options.project) : undefined;
+  const root = options.project ? resolve13(options.project) : undefined;
   const project = root ?? "";
   const versions = tools();
   const info = {
@@ -46729,7 +49955,8 @@ function doctor(options) {
     platform: `${process.platform}-${process.arch}`,
     platform_status: "Development tests have run on macOS (Apple silicon) only. No release has been observed in a desktop app; other systems are untested.",
     source_limits: LIMITS,
-    originals_cache: project ? existsSync8(join15(project, ".stemma/originals")) : false
+    word_limits: WORD_LIMITS,
+    originals_cache: project ? existsSync9(join17(project, ".stemma/originals")) : false
   };
   const missing = ISOLATION_FLAGS.filter((f) => !flags[f]);
   const lines = [
@@ -46742,6 +49969,7 @@ function doctor(options) {
     `Project: ${project || "none named"}`,
     `Platform: ${info.platform}. ${info.platform_status}`,
     `Limits on originals: ${LIMITS.input_bytes / 1048576} MiB a file, ${LIMITS.text_bytes / 1048576} MiB of text and ${LIMITS.parts} pages or sections. Reading a PDF is stopped past ${LIMITS.pdf_memory_bytes / 1073741824} GiB of memory.`,
+    `Limits on a Word manuscript: ${WORD_LIMITS.file_bytes / 1048576} MiB a file, ${WORD_LIMITS.total_bytes / 1048576} MiB expanded, ${WORD_LIMITS.entries} archive entries. No Word file saved by a real tool has been tested.`,
     missing.length === 0 ? "Start flags: no run-time downloads, and no .env or bunfig.toml is loaded." : `WARNING: started without ${missing.join(" ")}. A .env or bunfig.toml in the working directory could run code or change settings.`
   ];
   emit(options, info, `${lines.join(`
@@ -46752,7 +49980,7 @@ function doctor(options) {
 function init(options) {
   if (!options.project)
     throw usageError("init needs --project <dir>.");
-  const root = resolve12(options.project);
+  const root = resolve13(options.project);
   const made = initProject(root);
   emit(options, { project: root, ...made }, `Created a Stemma project in ${root}
 ${made.written.map((f) => `  wrote ${f}`).join(`
@@ -46812,7 +50040,7 @@ function recordAdd(options, kind) {
   const corpus = openCorpus(root);
   let input;
   try {
-    input = readFileSync12(options.input === "-" ? 0 : resolve12(root, options.input), "utf8");
+    input = readFileSync13(options.input === "-" ? 0 : resolve13(root, options.input), "utf8");
   } catch {
     throw new InvalidInput("The input file cannot be read.");
   }
@@ -46878,7 +50106,7 @@ function check(options) {
     throw usageError("Use --changed or --all, not both.");
   const started = new Date;
   const root = requireProject(options);
-  const { body, errors } = runChecks(loadCorpus(readProject(openProject(root))), tools());
+  const { body, errors } = runChecks(openCorpus(root), tools());
   const report = {
     schema: "stemma.check-report/0",
     body,
@@ -46892,7 +50120,7 @@ function check(options) {
   const widened = options.all ? "" : `The whole project is checked each time.
 `;
   emit(options, report, `${renderReport(body)}
-${widened}Full report: ${join15(root, REPORT_PATH)}
+${widened}Full report: ${join17(root, REPORT_PATH)}
 `);
   if (errors.length > 0) {
     process.stderr.write(`A check failed to run. This is a Stemma defect and no result may be read as a pass.
@@ -46904,10 +50132,6 @@ ${errors.join(`
   if (body.results.some((r) => r.check === "record.valid" && r.outcome === "unverifiable" && r.open && r.reason_code?.startsWith("manuscript_")))
     return 3;
   return body.label === "checked_clean" ? 0 : 1;
-}
-function openProject(root) {
-  openCorpus(root);
-  return root;
 }
 function dispatch(command, rest, options) {
   const only = (count) => {
@@ -46924,6 +50148,8 @@ function dispatch(command, rest, options) {
     case "init":
       only(0);
       return init(options);
+    case "takeover":
+      return takeover(options, rest);
     case "validate":
       return validate2(options, rest);
     case "fmt":
@@ -47058,8 +50284,8 @@ async function main(argv) {
     const two = TWO_WORDS.has(first);
     const command = two ? `${first} ${others[0] ?? ""}`.trim() : first;
     const rest = two ? others.slice(1) : others;
-    if (NOT_YET.has(first) || NOT_YET_SUB.has(command)) {
-      throw new CommandError(2, "not_implemented", `\`${NOT_YET.has(first) ? first : command}\` is not implemented in this version. Nothing was done.`);
+    if (NOT_YET2.has(first) || NOT_YET_SUB.has(command)) {
+      throw new CommandError(2, "not_implemented", `\`${NOT_YET2.has(first) ? first : command}\` is not implemented in this version. Nothing was done.`);
     }
     const taken = COMMAND_OPTIONS[command];
     if (!taken)
@@ -47069,7 +50295,7 @@ async function main(argv) {
       throw usageError(`--${extra} is not an option of this command.`);
     return await dispatch(command, rest, { ...values, format });
   } catch (error) {
-    const known = error instanceof CommandError ? error : error instanceof InvalidInput ? new CommandError(5, "invalid_input", `${error.message} Nothing was written.`) : error instanceof UnsupportedFile ? new CommandError(5, "unsupported_file", error.message) : error instanceof Unconvertible ? new CommandError(5, "invalid_input", `${error.message} Nothing was written.`) : error instanceof DuplicateOriginal ? new CommandError(5, "already_held", `A source file already holds this original: ${error.holders.map((h) => `source ${h.source} (${h.text})`).join(", ")}. Nothing was written and nothing was merged. To add another conversion or attach it to another source, name that source with --source.`, error.holders.map((h) => h.source)) : error instanceof ActorNeeded ? usageError("The input has no `created` stamp, so say who is adding it with --actor.") : error instanceof UnsafePath ? new CommandError(5, "unsafe_path", "That path leaves the project, is not a plain file, or would overwrite something. Nothing was written there.", [error.message]) : error instanceof AlreadyInitialized ? new CommandError(5, "already_initialized", "This directory already holds stemma.json; init changed nothing.") : new CommandError(70, "internal_error", `Internal error; no result may be read as a pass. ${error instanceof Error ? error.message : ""}`);
+    const known = error instanceof CommandError ? error : error instanceof InvalidInput ? new CommandError(5, "invalid_input", `${error.message} Nothing was written.`) : error instanceof UnsupportedFile ? new CommandError(5, "unsupported_file", error.message) : error instanceof Unconvertible ? new CommandError(5, "invalid_input", `${error.message} Nothing was written.`) : error instanceof DuplicateOriginal ? new CommandError(5, "already_held", `A source file already holds this original: ${error.holders.map((h) => `source ${h.source} (${h.text})`).join(", ")}. Nothing was written and nothing was merged. To add another conversion or attach it to another source, name that source with --source.`, error.holders.map((h) => h.source)) : error instanceof ProjectBusy ? new CommandError(3, "busy", "Another Stemma command is writing in this project. Wait for it to finish. If none is running, delete .stemma/write.lock.") : error instanceof StaleInput ? new CommandError(5, "stale_input", "A file changed while the command ran, so nothing was written. Run it again.", [error.message]) : error instanceof ActorNeeded ? usageError("The input has no `created` stamp, so say who is adding it with --actor.") : error instanceof UnsafePath ? new CommandError(5, "unsafe_path", "That path leaves the project, is not a plain file, or would overwrite something. Nothing was written there.", [error.message]) : error instanceof AlreadyInitialized ? new CommandError(5, "already_initialized", "This directory already holds stemma.json; init changed nothing.") : new CommandError(70, "internal_error", `Internal error; no result may be read as a pass. ${error instanceof Error ? error.message : ""}`);
     if (json)
       process.stdout.write(canonical({ error: { code: known.code, message: known.message, paths: known.paths } }));
     else

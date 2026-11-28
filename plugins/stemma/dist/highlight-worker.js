@@ -101318,7 +101318,10 @@ var FULLY_CHECKED_KINDS = new Set([
   "note",
   "claim",
   "attestation",
-  "authorship_mark"
+  "authorship_mark",
+  "chapter",
+  "import_batch",
+  "intake_item"
 ]);
 
 // packages/records/src/sourcefile.ts
@@ -101327,6 +101330,7 @@ var NOTE_ROLES = ["footnote"];
 var FURNITURE_ROLES = ["running-head", "folio", "boilerplate"];
 var ASIDE_ROLES = ["figure", "note"];
 var BLOCK_ROLES = [...MAIN_ROLES, ...NOTE_ROLES, ...FURNITURE_ROLES, ...ASIDE_ROLES];
+var made = new WeakMap;
 // packages/records/src/search-fold.ts
 var LETTERS = {
   "\xE6": "ae",
@@ -101465,7 +101469,14 @@ var NO_HIGHLIGHT = {
   right_to_left: "A quoted line holds right-to-left text, whose order cannot be tied to places with certainty.",
   ligature: "A quoted word holds a ligature, one shape for several letters.",
   unclear_positions: "The places of the quoted letters cannot be told with certainty: what is drawn does not agree, letter for letter, with the page\u2019s text.",
-  recognition_layer: "The only positions are those of an invisible text layer over an image, as a scan put through character recognition has. Nothing can check that they lie on the printed words.",
+  recognition_layer: "The quoted words are invisible text over a picture, on a page that is not read as a scan, since solid pictures cover too little of it or too much of its text is seen. So no place is estimated.",
+  no_text_layer: "The page of the PDF has no text layer, as a scan that has not been put through character recognition has none. Nothing is recognized in it, so no place can be estimated.",
+  scan_weak_match: "This page reads as a scan. The quoted words were not found closely enough in its text that is not seen to estimate their place.",
+  scan_ambiguous: "This page reads as a scan. More than one place in its text that is not seen could be the quoted words, and the words around them do not settle which.",
+  scan_context: "This page reads as a scan. Its text that is not seen has one place like the quoted words, but the words around that place are not those around them in the source text.",
+  scan_differs: "This page reads as a scan. The closest place in its text that is not seen differs from the quoted words in a number or in a word of denial, such as \u201Cnot\u201D, so it may say something else.",
+  scan_short: "This page reads as a scan. The quoted words are too short to be looked for in its text that is not seen with confidence.",
+  scan_off_page: "This page reads as a scan. Its text that is not seen puts quoted words off the page.",
   invisible_text: "The quoted words are in text that is drawn invisibly.",
   hidden_text: "Quoted words may not be seen where the text layer places them: they are drawn in a light or transparent color, too small, without a shape, clipped, or off the page.",
   covered: "Something else is painted over or under quoted words, such as an image, a line, or a colored area, so they may not be seen there.",
@@ -101483,6 +101494,153 @@ var NO_HIGHLIGHT = {
 };
 var noHighlight = (reason) => ({ state: "none", reason, why: NO_HIGHLIGHT[reason] });
 
+// packages/extract/src/pdf-estimate.ts
+var ESTIMATE_BOUNDS = { like: 0.85, lead: 0.06, least: 20, context: 80, around: 0.7, settles: 0.2, most: 4000, work: 80000000, candidates: 8 };
+var DENIALS = ["no", "never", "neither", "without", "nt"];
+var RIGHT_TO_LEFT = /[\u0590-\u08FF\u200F\u202B\u202E\u2067\uFB1D-\uFDFF\uFE70-\uFEFC\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u;
+var foldLetters = (text) => [...text.normalize("NFKD").replace(/\u017F/g, "s").toLowerCase()].filter((c) => /[\p{L}\p{N}]/u.test(c));
+function lineRects(glyphs) {
+  const rects = [];
+  let last;
+  for (const glyph of glyphs) {
+    if (glyph === last)
+      continue;
+    const rect = rects.at(-1);
+    if (rect && last) {
+      const height = Math.min(glyph.bottom - glyph.top, last.bottom - last.top);
+      const shared = Math.min(glyph.bottom, last.bottom) - Math.max(glyph.top, last.top);
+      const gap = glyph.left - last.right;
+      if (shared > height * 0.5 && gap > -height && gap < height * 4) {
+        Object.assign(rect, {
+          left: Math.min(rect.left, glyph.left),
+          top: Math.min(rect.top, glyph.top),
+          right: Math.max(rect.right, glyph.right),
+          bottom: Math.max(rect.bottom, glyph.bottom)
+        });
+        last = glyph;
+        continue;
+      }
+    }
+    rects.push({ left: glyph.left, top: glyph.top, right: glyph.right, bottom: glyph.bottom });
+    last = glyph;
+  }
+  return rects;
+}
+function stretches(wanted, page) {
+  let edits = Int32Array.from({ length: wanted.length + 1 }, (_, i) => i);
+  let begins = new Int32Array(wanted.length + 1);
+  let nextEdits = new Int32Array(wanted.length + 1);
+  let nextBegins = new Int32Array(wanted.length + 1);
+  const found = [];
+  for (let at = 0;at < page.length; at++) {
+    nextEdits[0] = 0;
+    nextBegins[0] = at + 1;
+    for (let i = 1;i <= wanted.length; i++) {
+      let least = edits[i - 1] + (wanted[i - 1] === page[at] ? 0 : 1);
+      let begin = begins[i - 1];
+      for (const [cost, from] of [[nextEdits[i - 1] + 1, nextBegins[i - 1]], [edits[i] + 1, begins[i]]]) {
+        if (cost < least || cost === least && from > begin) {
+          least = cost;
+          begin = from;
+        }
+      }
+      nextEdits[i] = least;
+      nextBegins[i] = begin;
+    }
+    [edits, nextEdits] = [nextEdits, edits];
+    [begins, nextBegins] = [nextBegins, begins];
+    found.push({ from: begins[wanted.length], to: at + 1, edits: edits[wanted.length] });
+  }
+  return found;
+}
+function alikeAt(wanted, page, side) {
+  if (wanted.length === 0)
+    return 0;
+  const a = side === "before" ? [...wanted].reverse() : wanted;
+  const b = (side === "before" ? [...page].reverse() : page).slice(0, Math.ceil(wanted.length * 1.2));
+  let row = Int32Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1;i <= a.length; i++) {
+    const next = new Int32Array(b.length + 1);
+    next[0] = i;
+    for (let j = 1;j <= b.length; j++)
+      next[j] = Math.min(row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1), row[j] + 1, next[j - 1] + 1);
+    row = next;
+  }
+  return Math.max(0, 1 - Math.min(...row) / a.length);
+}
+function telling(letters) {
+  const text = letters.join("");
+  return [letters.filter((c) => /\p{N}/u.test(c)).join(""), ...DENIALS.map((word) => text.split(word).length - 1)].join(" ");
+}
+function findWords(words, page) {
+  const wanted = foldLetters(words.quoted);
+  if (wanted.length < ESTIMATE_BOUNDS.least)
+    return { refused: "scan_short" };
+  if (wanted.length > ESTIMATE_BOUNDS.most || wanted.length * page.length > ESTIMATE_BOUNDS.work)
+    return { refused: "too_much" };
+  const most = Math.floor(wanted.length * (1 - ESTIMATE_BOUNDS.like));
+  const lead = Math.max(2, Math.ceil(wanted.length * ESTIMATE_BOUNDS.lead));
+  const places = [];
+  for (const one of stretches(wanted, page).filter((f) => f.edits <= most + lead).sort((a, b) => a.edits - b.edits || a.to - b.to)) {
+    if (places.some((p) => Math.min(p.to, one.to) - Math.max(p.from, one.from) > wanted.length / 2))
+      continue;
+    places.push(one);
+    if (places.length > ESTIMATE_BOUNDS.candidates)
+      break;
+  }
+  const best = places[0];
+  if (!best || best.edits > most)
+    return { refused: "scan_weak_match" };
+  const rivals = places.filter((p) => p.edits <= most || p.edits < best.edits + lead);
+  if (rivals.length > ESTIMATE_BOUNDS.candidates)
+    return { refused: "scan_ambiguous" };
+  const before = foldLetters(words.before).slice(-ESTIMATE_BOUNDS.context);
+  const after = foldLetters(words.after).slice(0, ESTIMATE_BOUNDS.context);
+  const sides = [before, after].map((side) => side.length >= ESTIMATE_BOUNDS.least ? side.length : 0);
+  const weight = sides[0] + sides[1];
+  let chosen = best;
+  if (weight === 0) {
+    if (rivals.length > 1)
+      return { refused: "scan_ambiguous" };
+  } else {
+    const [first, second] = rivals.map((place) => ({
+      place,
+      like: ((sides[0] ? sides[0] * alikeAt(before, page.slice(0, place.from), "before") : 0) + (sides[1] ? sides[1] * alikeAt(after, page.slice(place.to), "after") : 0)) / weight
+    })).sort((a, b) => b.like - a.like);
+    if (first.like < ESTIMATE_BOUNDS.around)
+      return { refused: rivals.length > 1 ? "scan_ambiguous" : "scan_context" };
+    if (second && first.like - second.like < ESTIMATE_BOUNDS.settles)
+      return { refused: "scan_ambiguous" };
+    chosen = first.place;
+    if (chosen.edits > most)
+      return { refused: "scan_ambiguous" };
+  }
+  return telling(page.slice(chosen.from, chosen.to)) === telling(wanted) ? chosen : { refused: "scan_differs" };
+}
+function estimatePlace(layer, from) {
+  let chosen = from.exact;
+  let method = "ocr_layer_offsets";
+  if (!chosen) {
+    if (!from.words)
+      return { refused: "scan_weak_match" };
+    const letters = layer.flatMap((glyph) => foldLetters(glyph.text).map((letter) => ({ letter, glyph })));
+    const found = findWords(from.words, letters.map((l) => l.letter));
+    if ("refused" in found)
+      return found;
+    chosen = letters.slice(found.from, found.to).map((l) => l.glyph);
+    method = "ocr_layer_match";
+  }
+  if (chosen.length === 0)
+    return { refused: "scan_weak_match" };
+  if (chosen.some((glyph) => !glyph.level))
+    return { refused: "rotated_text" };
+  const rects = lineRects(chosen);
+  const onQuotedLine = (glyph) => rects.some((r) => Math.min(r.bottom, glyph.bottom) - Math.max(r.top, glyph.top) > (glyph.bottom - glyph.top) * 0.5);
+  if (layer.some((glyph) => RIGHT_TO_LEFT.test(glyph.text) && onQuotedLine(glyph)))
+    return { refused: "right_to_left" };
+  return { method, rects };
+}
+
 // packages/extract/src/pdf-highlight.ts
 var HIGHLIGHT_BOUNDS = { operators: 300000, glyphs: 1e5, boxes: 500 };
 var BOX = { down: 0.22, up: 0.75 };
@@ -101491,6 +101649,8 @@ var OUTLINE = { before: 0.25, after: 0.35, down: 0.45, up: 1.15 };
 var LEAST_SIZE = 4;
 var DARKEST_SEEN = 0.6;
 var WHITE = 0.97;
+var SCAN = { images: 0.5, unseen: 0.5 };
+var LEVEL = 0.09;
 var IDENTITY = [1, 0, 0, 1, 0, 0];
 var times = (m, n) => [
   m[0] * n[0] + m[2] * n[1],
@@ -101525,6 +101685,7 @@ class Refused extends Error {
     this.reason = reason;
   }
 }
+var WITH_ALPHA = 3;
 var SYMBOL_FONT = /symbol|dingbats|wingdings|webdings/i;
 var HIDDEN = 2;
 var PRINT = 4;
@@ -101643,7 +101804,13 @@ async function drawing(pdfjs, page) {
     state.x = state.lineX += x;
     state.y = state.lineY += y;
   };
-  const image = (order) => paints.push({ box: intersection(around(state.ctm, 0, 0, 1, 1), state.clip), order, white: false, image: true });
+  const image = (order, stencil, held) => paints.push({
+    box: intersection(around(state.ctm, 0, 0, 1, 1), state.clip),
+    order,
+    white: false,
+    image: true,
+    picture: { stencil, faint: state.fillAlpha < 1 || !state.normalBlend, held }
+  });
   const show = (items, order) => {
     const { font, size } = state;
     if (!font)
@@ -101682,6 +101849,7 @@ async function drawing(pdfjs, page) {
         span: Math.abs(width * h) * Math.hypot(whole[0], whole[1]),
         size: size * whole[3],
         upright: upright(whole) && h > 0 && state.direction > 0,
+        toward: [whole[0] * Math.sign(h), whole[1] * Math.sign(h)],
         blank: !outline && !glyph.accent && /^\s*$/u.test(String(glyph.unicode ?? "")),
         space: /^\s*$/u.test(String(glyph.unicode ?? "")),
         order,
@@ -101862,9 +102030,11 @@ async function drawing(pdfjs, page) {
         break;
       case "paintImageXObject":
       case "paintInlineImageXObject":
+        image(order, false, args?.[0]);
+        break;
       case "paintImageMaskXObject":
       case "paintSolidColorImageMask":
-        image(order);
+        image(order, true);
         break;
       default:
         throw new Refused("unknown_drawing");
@@ -101873,28 +102043,26 @@ async function drawing(pdfjs, page) {
   return { glyphs, paints };
 }
 var marks = (text) => [...cleanText(text.replace(/[\f\0]/g, " "))].filter((c) => !/\s/u.test(c));
-var RIGHT_TO_LEFT = /[\u0590-\u08FF\u200F\u202B\u202E\u2067\uFB1D-\uFDFF\uFE70-\uFEFC\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u;
 var LIGATURE = /[\uFB00-\uFB4F]/u;
-async function place(pdfjs, page, target) {
-  const content = await page.getTextContent({ disableNormalization: true });
-  const read = readPageItems(content.items);
-  const text = read.lines.map((line) => cleanText(line.text).replace(/\n/g, " ")).join(`
-`);
-  if (sha256(text) !== target.text_sha256)
-    throw new Refused("text_differs");
-  if (page.rotate % 360 !== 0)
-    throw new Refused("rotated_page");
-  for (const [from, to] of target.ranges) {
-    const end = text.indexOf(`
-`, to - 1);
-    if (RIGHT_TO_LEFT.test(text.slice(text.lastIndexOf(`
-`, from) + 1, end < 0 ? text.length : end)))
-      throw new Refused("right_to_left");
-  }
-  const { glyphs, paints } = await drawing(pdfjs, page);
-  const [vx0, vy0, vx1, vy1] = page.view;
-  const view = { x0: vx0, y0: vy0, x1: vx1, y1: vy1 };
-  const onPage = glyphs.filter((g) => !(g.x + g.span < view.x0 || g.x > view.x1 || g.y < view.y0 || g.y > view.y1));
+function pageRead(pdfjs, page) {
+  let content;
+  let drawn;
+  return {
+    content: () => content ??= page.getTextContent({ disableNormalization: true }).then((got) => {
+      const read = readPageItems(got.items);
+      return { read, text: read.lines.map((line) => cleanText(line.text).replace(/\n/g, " ")).join(`
+`) };
+    }),
+    drawing: () => drawn ??= drawing(pdfjs, page)
+  };
+}
+var viewOfPage = (page) => {
+  const [x0, y0, x1, y1] = page.view;
+  return { x0, y0, x1, y1 };
+};
+var beginsOnPage = (g, view) => !(g.x + g.span < view.x0 || g.x > view.x1 || g.y < view.y0 || g.y > view.y1);
+function quotedGlyphs({ read, text }, glyphs, view, target) {
+  const onPage = glyphs.filter((g) => beginsOnPage(g, view));
   const drawn = onPage.flatMap((glyph) => marks(glyph.unicode).map((character) => ({ character, glyph })));
   const given = read.items.flatMap((item, i) => marks(item.str).map((character) => ({
     character,
@@ -101932,6 +102100,25 @@ async function place(pdfjs, page, target) {
   }
   if (chosen.length === 0)
     throw new Refused("unclear_positions");
+  return chosen;
+}
+async function place(page, target, once) {
+  const content = await once.content();
+  const { text } = content;
+  if (sha256(text) !== target.text_sha256)
+    throw new Refused("text_differs");
+  if (page.rotate % 360 !== 0)
+    throw new Refused("rotated_page");
+  for (const [from, to] of target.ranges) {
+    const end = text.indexOf(`
+`, to - 1);
+    if (RIGHT_TO_LEFT.test(text.slice(text.lastIndexOf(`
+`, from) + 1, end < 0 ? text.length : end)))
+      throw new Refused("right_to_left");
+  }
+  const { glyphs, paints } = await once.drawing();
+  const view = viewOfPage(page);
+  const chosen = quotedGlyphs(content, glyphs, view, target);
   const wanted = new Set(chosen.map((c) => c.glyph));
   for (const { glyph } of chosen) {
     if (glyph.mode === 3) {
@@ -101999,6 +102186,113 @@ async function place(pdfjs, page, target) {
   }
   return runs.map((run) => run.box);
 }
+function onViewport(viewport, box) {
+  const [ax, ay] = viewport.convertToViewportPoint(box.x0, box.y0);
+  const [bx, by] = viewport.convertToViewportPoint(box.x1, box.y1);
+  return { left: Math.min(ax, bx), top: Math.min(ay, by), right: Math.max(ax, bx), bottom: Math.max(ay, by) };
+}
+function fractions(viewport, rects) {
+  const part = (n) => Math.round(Math.min(1, Math.max(0, n)) * 1e6) / 1e6;
+  return rects.map((r) => {
+    const left = part(r.left / viewport.width);
+    const top = part(r.top / viewport.height);
+    return { left, top, width: part(r.right / viewport.width - left), height: part(r.bottom / viewport.height - top) };
+  });
+}
+function shareOfPage(boxes, view) {
+  const cells = 200;
+  const wide = cells + 1;
+  const edges = new Int32Array(wide * wide);
+  const cell = (at, from, to) => Math.min(cells, Math.max(0, Math.ceil((at - from) / (to - from) * cells - 0.5)));
+  for (const box of boxes) {
+    const [left, right] = [cell(box.x0, view.x0, view.x1), cell(box.x1, view.x0, view.x1)];
+    const [low, high] = [cell(box.y0, view.y0, view.y1), cell(box.y1, view.y0, view.y1)];
+    if (left >= right || low >= high)
+      continue;
+    edges[low * wide + left]++;
+    edges[low * wide + right]--;
+    edges[high * wide + left]--;
+    edges[high * wide + right]++;
+  }
+  const above = new Int32Array(wide);
+  let held = 0;
+  for (let row = 0;row < cells; row++) {
+    let along = 0;
+    for (let column = 0;column < cells; column++) {
+      above[column] += edges[row * wide + column];
+      along += above[column];
+      if (along > 0)
+        held++;
+    }
+  }
+  return held / (cells * cells);
+}
+async function seeThrough(page, held) {
+  const data = typeof held !== "string" ? held : await new Promise((resolve) => (held.startsWith("g_") ? page.commonObjs : page.objs).get(held, resolve));
+  return data?.kind === WITH_ALPHA;
+}
+async function pictures(page, paints) {
+  const known = new Map;
+  const found = [];
+  for (const paint of paints) {
+    const picture = paint.picture;
+    if (!picture || picture.faint)
+      continue;
+    if (!picture.stencil && !known.has(picture.held))
+      known.set(picture.held, await seeThrough(page, picture.held));
+    if (picture.stencil || !known.get(picture.held))
+      found.push({ ...paint, solid: !picture.stencil });
+  }
+  return found;
+}
+async function estimate(page, target, once, why) {
+  if (why === "right_to_left" || why === "page_count")
+    return noHighlight(why);
+  const [content, { glyphs, paints }] = [await once.content(), await once.drawing()];
+  const view = viewOfPage(page);
+  const images = await pictures(page, paints);
+  if (shareOfPage(images.map((p) => p.box), view) < SCAN.images)
+    return noHighlight(why);
+  if (content.text.trim() === "")
+    return noHighlight("no_text_layer");
+  const shown = glyphs.filter((g) => !g.space && beginsOnPage(g, view));
+  const unseen = (g) => g.mode === 3 || images.some((p) => p.solid && p.order > g.order && inside(g.core, p.box, 0.5));
+  const behind = shown.filter((g) => unseen(g) && images.some((p) => meet(p.box, g.box)));
+  if (behind.length === 0 || behind.length < SCAN.unseen * shown.length)
+    return noHighlight(why);
+  const viewport = page.getViewport({ scale: 1 });
+  const layer = new Map(behind.map((glyph) => {
+    const [x0, y0] = viewport.convertToViewportPoint(glyph.x, glyph.y);
+    const [x1, y1] = viewport.convertToViewportPoint(glyph.x + glyph.toward[0], glyph.y + glyph.toward[1]);
+    return [glyph, { text: glyph.unicode, ...onViewport(viewport, glyph.box), level: x1 > x0 && Math.abs(y1 - y0) <= (x1 - x0) * LEVEL }];
+  }));
+  let exact;
+  if (target.ranges.length > 0 && sha256(content.text) === target.text_sha256) {
+    try {
+      const chosen = quotedGlyphs(content, glyphs, view, target).filter((c) => !c.glyph.space);
+      if (chosen.some((c) => !layer.has(c.glyph)))
+        return noHighlight(why);
+      exact = chosen.map((c) => layer.get(c.glyph));
+    } catch (error) {
+      if (!(error instanceof Refused))
+        throw error;
+    }
+  }
+  const made = estimatePlace([...layer.values()], { ...exact ? { exact } : {}, ...target.words ? { words: target.words } : {} });
+  if ("refused" in made)
+    return noHighlight(made.refused);
+  if (made.rects.length > HIGHLIGHT_BOUNDS.boxes)
+    return noHighlight("too_much");
+  const boxes = fractions(viewport, made.rects.map((r) => ({
+    left: Math.max(0, r.left),
+    top: Math.max(0, r.top),
+    right: Math.min(viewport.width, r.right),
+    bottom: Math.min(viewport.height, r.bottom)
+  })));
+  if (boxes.some((box) => !(box.width > 0 && box.height > 0)))
+    return noHighlight("scan_off_page");
+  return { state: "estimate", method: made.method, sha256: target.sha256, page: target.page, page_count: target.page_count, boxes };
+}
 async function locateOnPage(bytes, target, assets = assetDirectory()) {
   const pdfjs = await Promise.resolve().then(() => (init_pdf(), exports_pdf));
   const worker = await Promise.resolve().then(() => (init_pdf_worker(), exports_pdf_worker));
@@ -102020,22 +102314,30 @@ async function locateOnPage(bytes, target, assets = assetDirectory()) {
     if (document2.numPages !== target.page_count || target.page < 1 || target.page > document2.numPages)
       return noHighlight("page_count");
     const page = await document2.getPage(target.page);
-    const rects = await place(pdfjs, page, target);
-    const viewport = page.getViewport({ scale: 1 });
-    const part = (n) => Math.round(Math.min(1, Math.max(0, n)) * 1e6) / 1e6;
-    return {
-      state: "boxes",
-      sha256: target.sha256,
-      page: target.page,
-      page_count: target.page_count,
-      boxes: rects.map((r) => {
-        const [ax, ay] = viewport.convertToViewportPoint(r.x0, r.y0);
-        const [bx, by] = viewport.convertToViewportPoint(r.x1, r.y1);
-        const left = part(Math.min(ax, bx) / viewport.width);
-        const top = part(Math.min(ay, by) / viewport.height);
-        return { left, top, width: part(Math.max(ax, bx) / viewport.width - left), height: part(Math.max(ay, by) / viewport.height - top) };
-      })
-    };
+    const once = pageRead(pdfjs, page);
+    let why = target.refused;
+    if (!why) {
+      try {
+        const rects = await place(page, target, once);
+        const viewport = page.getViewport({ scale: 1 });
+        return {
+          state: "boxes",
+          sha256: target.sha256,
+          page: target.page,
+          page_count: target.page_count,
+          boxes: fractions(viewport, rects.map((r) => onViewport(viewport, r)))
+        };
+      } catch (error) {
+        if (!(error instanceof Refused))
+          throw error;
+        why = error.reason;
+      }
+    }
+    try {
+      return await estimate(page, target, once, why);
+    } catch (error) {
+      return noHighlight(why ?? (error instanceof Refused ? error.reason : "unreadable"));
+    }
   } catch (error) {
     return noHighlight(error instanceof Refused ? error.reason : "unreadable");
   } finally {
