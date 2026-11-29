@@ -101191,8 +101191,8 @@ var init_pdf_worker = __esm(() => {
 });
 
 // packages/extract/src/index.ts
-import { existsSync } from "fs";
-import { dirname, join } from "path";
+import { existsSync as existsSync2 } from "fs";
+import { dirname, join as join2 } from "path";
 
 // packages/extract/src/stamps.ts
 var STAMP_RULES_VERSION = "1";
@@ -101233,7 +101233,11 @@ function removeFromPieces(pieces) {
 }
 
 // packages/extract/src/pdf-lines.ts
-function readPageItems(content) {
+function setFixed(item, fixedFonts) {
+  const [a, b, c, d] = item.transform;
+  return item.dir === "ltr" && fixedFonts.has(item.fontName ?? "") && a > 0 && d > 0 && Math.abs(b) <= a * 0.01 && Math.abs(c) <= d * 0.01;
+}
+function readPageItems(content, fixedFonts) {
   const items = content.flatMap((item) => typeof item.str === "string" ? [item] : []);
   const cleaned = removeFromPieces(items.map((item) => ({ text: item.str, after: item.hasEOL ? `
 ` : "" })));
@@ -101246,12 +101250,40 @@ function readPageItems(content) {
     line.text += piece;
     if (piece !== "") {
       const [a, b, , d, x, y] = item.transform;
-      line.items.push({ text: piece, x, y, width: item.width, size: Math.hypot(a, b) || Math.abs(d) });
+      const placed = { text: piece, x, y, width: item.width, size: Math.hypot(a, b) || Math.abs(d) };
+      if (fixedFonts && setFixed(item, fixedFonts))
+        placed.fixed = true;
+      line.items.push(placed);
     }
     if (item.hasEOL)
       lines.push({ items: [], text: "" });
   }
   return { text, lines: lines.filter((l) => l.text.trim() !== ""), removed: removals(cleaned.rules), items, kept: cleaned.texts };
+}
+
+// packages/extract/src/pdf-open.ts
+import { existsSync } from "fs";
+import { join } from "path";
+async function openPdf(bytes, assets, quiet = false, asHeld = false) {
+  for (const name of ["cmaps", "standard_fonts"]) {
+    if (!existsSync(join(assets, name)))
+      throw new Error(`the PDF library's ${name} data is missing from ${assets}`);
+  }
+  const pdfjs = await Promise.resolve().then(() => (init_pdf(), exports_pdf));
+  const worker = await Promise.resolve().then(() => (init_pdf_worker(), exports_pdf_worker));
+  globalThis.pdfjsWorker = worker;
+  const task = pdfjs.getDocument({
+    data: new Uint8Array(bytes),
+    cMapUrl: `${join(assets, "cmaps")}/`,
+    cMapPacked: true,
+    ...asHeld ? { fontExtraProperties: true } : { standardFontDataUrl: `${join(assets, "standard_fonts")}/` },
+    useSystemFonts: false,
+    disableFontFace: true,
+    enableXfa: false,
+    stopAtErrors: true,
+    ...quiet ? { verbosity: pdfjs.VerbosityLevel.ERRORS } : {}
+  });
+  return { pdfjs, task };
 }
 
 // packages/records/src/json.ts
@@ -101321,16 +101353,63 @@ var FULLY_CHECKED_KINDS = new Set([
   "authorship_mark",
   "chapter",
   "import_batch",
-  "intake_item"
+  "intake_item",
+  "decision",
+  "support_record",
+  "inference",
+  "construct",
+  "method",
+  "governing_record",
+  "governing_entry",
+  "voice_profile",
+  "voice_example",
+  "round_choice",
+  "search",
+  "plan",
+  "ai_activity",
+  "audit_finding",
+  "place",
+  "place_name",
+  "place_location",
+  "place_assertion",
+  "image",
+  "review_comment"
 ]);
 
 // packages/records/src/sourcefile.ts
-var MAIN_ROLES = ["undetermined", "paragraph", "heading", "blockquote", "list-item", "table", "caption"];
+var MAIN_ROLES = ["undetermined", "paragraph", "heading", "blockquote", "list-item", "preformatted", "table", "caption"];
 var NOTE_ROLES = ["footnote"];
 var FURNITURE_ROLES = ["running-head", "folio", "boilerplate"];
 var ASIDE_ROLES = ["figure", "note"];
 var BLOCK_ROLES = [...MAIN_ROLES, ...NOTE_ROLES, ...FURNITURE_ROLES, ...ASIDE_ROLES];
 var made = new WeakMap;
+
+// packages/records/src/csl-terms.ts
+var words = (list) => new Set(list.split(" "));
+var CSL_TYPES = words("article article-journal article-magazine article-newspaper bill book broadcast chapter classic collection " + "dataset document entry entry-dictionary entry-encyclopedia event figure graphic hearing interview legal_case legislation " + "manuscript map motion_picture musical_score pamphlet paper-conference patent performance periodical personal_communication " + "post post-weblog regulation report review review-book software song speech standard thesis treaty webpage");
+var CSL_NAMES = words("author chair collection-editor compiler composer container-author contributor curator director editor " + "editorial-director executive-producer guest host illustrator interviewer narrator organizer original-author performer producer " + "recipient reviewed-author script-writer series-creator translator");
+var CSL_DATES = words("accessed available-date event-date original-date submitted");
+var CSL_VARIABLES = words("abstract annote archive archive_collection archive_location archive-place authority call-number " + "chapter-number citation-label citation-number collection-number collection-title container-title container-title-short " + "dimensions division edition event event-title event-place genre issue jurisdiction keyword language license medium note " + "number number-of-pages number-of-volumes original-publisher original-publisher-place original-title page part part-title " + "printing publisher publisher-place references reviewed-genre reviewed-title scale section source status supplement " + "title-short URL version volume volume-title");
+var LOCATOR_TERMS = words("act appendix article-locator book canon chapter column elocation equation figure folio " + "issue line note number opus page paragraph part rule scene section sub-verbo " + "supplement table timestamp title-locator verse version volume");
+
+// packages/records/src/geo.ts
+var PLACE_KINDS = new Set(["place", "place_name", "place_location", "place_assertion"]);
+
+// packages/records/src/repository.ts
+var RAW_HOSTS = {
+  "github.com": "raw.githubusercontent.com",
+  "gist.github.com": "gist.githubusercontent.com"
+};
+var PATH_COMMIT_HOSTS = [...Object.keys(RAW_HOSTS), ...Object.values(RAW_HOSTS), "gitlab.com", "bitbucket.org", "codeberg.org"];
+
+// packages/records/src/validate.ts
+var LOCATOR_TYPES = new Set(["Locator", "Extent"]);
+// packages/records/src/places.ts
+var NUMBER = "(?:\\d{1,3}|[A-Z])(?:\\.\\d{1,3})*";
+var SECTION_NUMBER = new RegExp(`^${NUMBER}$`);
+var QUOTED = "\u201C[^\u201C\u201D]+\u201D";
+var LIST = "\\d{1,5}(?:[-\u2013]\\d{1,5})?(?:, \\d{1,5}(?:[-\u2013]\\d{1,5})?)*";
+var PLACE = new RegExp(`(?:(${QUOTED}(?: > ${QUOTED})*)|(${NUMBER}))(?:, paras?\\. (${LIST}))?(?:$|; (?!$))`, "y");
 // packages/records/src/search-fold.ts
 var LETTERS = {
   "\xE6": "ae",
@@ -101349,19 +101428,144 @@ var LETTERS = {
   "\u0649": "\u064A"
 };
 var LETTER = new RegExp(`[${Object.keys(LETTERS).join("")}]`, "g");
-// packages/extract/src/markup.ts
-var RAW = new Set(["script", "style"]);
-var VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
-
 // packages/extract/src/model.ts
 var cleanText = (text) => text.replace(/\r\n?/g, `
 `).replace(/[\u0000-\u0008\u000b\u000e-\u001f\u007f]/g, " ").replace(/\ufeff/g, "");
 
+// packages/extract/src/markup.ts
+var RAW = new Set(["script", "style"]);
+var VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"]);
+
+// packages/extract/src/preformatted.ts
+var LINE_ELEMENTS = new Set([
+  "address",
+  "article",
+  "aside",
+  "blockquote",
+  "caption",
+  "dd",
+  "div",
+  "dl",
+  "dt",
+  "figcaption",
+  "figure",
+  "footer",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "header",
+  "li",
+  "main",
+  "nav",
+  "ol",
+  "p",
+  "pre",
+  "section",
+  "table",
+  "tr",
+  "ul"
+]);
+
+// packages/extract/src/pdf-tables.ts
+function tablesIn(node) {
+  return node.role === "Table" ? [node] : (node.children ?? []).flatMap(tablesIn);
+}
+function outline(table) {
+  const made = { rows: [], nested: false };
+  const idsOf = (node, into) => {
+    if (node.role === "Table")
+      made.nested = true;
+    if (node.type === "content")
+      into.add(node.id);
+    for (const child of node.children ?? [])
+      idsOf(child, into);
+  };
+  const walk = (node, head) => {
+    for (const child of node.children ?? []) {
+      if (child.role === "Table")
+        made.nested = true;
+      else if (child.role === "TR") {
+        const cells = (child.children ?? []).filter((c) => c.role === "TD" || c.role === "TH").map((cell) => {
+          const ids = new Set;
+          for (const kid of cell.children ?? [])
+            idsOf(kid, ids);
+          return { node: cell, ids };
+        });
+        if (cells.length > 0)
+          made.rows.push({ head, cells });
+      } else if (child.role !== "Caption")
+        walk(child, head || child.role === "THead");
+    }
+  };
+  walk(table, false);
+  return made;
+}
+function cellText(pieces) {
+  const lines = [];
+  let last;
+  for (const piece of pieces) {
+    if (!last || Math.abs(piece.y - last.y) > piece.size * 0.5)
+      lines.push(piece.text);
+    else {
+      const apart = piece.x - (last.x + last.width) > piece.size * 0.15 && !/\s$/u.test(lines.at(-1)) && !/^\s/u.test(piece.text);
+      lines[lines.length - 1] += `${apart ? " " : ""}${piece.text}`;
+    }
+    last = piece;
+  }
+  return { lines: lines.map((l) => l.trim()).filter(Boolean), shown: pieces.filter((p) => p.text.trim() !== "") };
+}
+async function readTaggedTables(tree, content) {
+  const found = tree ? tablesIn(tree).map(outline) : [];
+  if (found.length === 0)
+    return [];
+  const items = await content();
+  const within = [];
+  const stack = [];
+  for (const item of items) {
+    if (typeof item.str === "string")
+      within.push(stack.findLast((id) => id !== undefined));
+    else if (item.type === "endMarkedContent")
+      stack.pop();
+    else if (item.type?.startsWith("beginMarkedContent"))
+      stack.push(item.id ?? undefined);
+  }
+  const read = readPageItems(items);
+  const placed = new Map;
+  for (const [at, item] of read.items.entries()) {
+    const id = within[at];
+    const text = read.kept[at].replace(/[\f\0]/g, " ");
+    if (id === undefined || text === "")
+      continue;
+    const [a, b, , d, x, y] = item.transform;
+    const piece = { text, x, y, width: item.width, size: Math.hypot(a, b) || Math.abs(d) };
+    (placed.get(id) ?? placed.set(id, []).get(id)).push({ at, piece });
+  }
+  return found.map((table) => ({
+    nested: table.nested,
+    rows: table.rows.map((row) => ({
+      head: row.head,
+      cells: row.cells.map(({ node, ids }) => {
+        const own = [...ids].flatMap((id) => placed.get(id) ?? []).sort((a, b) => a.at - b.at).map((p) => p.piece);
+        const { lines, shown } = cellText(own);
+        return { header: node.role === "TH", spans: (node.colSpan ?? 1) > 1 || (node.rowSpan ?? 1) > 1, lines, pieces: shown };
+      })
+    }))
+  }));
+}
 // packages/extract/src/zip.ts
 var ZIP_LIMITS = { entries: 20000, entry_bytes: 100 * 1024 * 1024, total_bytes: 400 * 1024 * 1024 };
 
 // packages/extract/src/docx.ts
 var SKIPPED = new Set(["w:del", "w:deltext", "w:instrtext", "w:movefrom", "w:ppr", "w:rpr"]);
+
+// packages/extract/src/anchors.ts
+var WRAPPERS = new Set(["div", "section", "article", "hgroup", "header"]);
+
+// packages/extract/src/furniture.ts
+var SECTIONING = new Set(["article", "aside", "main", "nav", "section"]);
 
 // packages/extract/src/html.ts
 var SKIP = new Set(["script", "style", "noscript", "template", "head", "iframe", "object", "svg", "form", "button", "select"]);
@@ -101375,65 +101579,44 @@ class PdfUnreadable extends Error {
   }
 }
 function assetDirectory() {
-  const shipped = join(import.meta.dir, "pdfjs");
-  if (existsSync(join(shipped, "cmaps")))
+  const shipped = join2(import.meta.dir, "pdfjs");
+  if (existsSync2(join2(shipped, "cmaps")))
     return shipped;
   return dirname(Bun.resolveSync("pdfjs-dist/package.json", import.meta.dir));
 }
-async function readPdf(bytes, limits, assets = assetDirectory()) {
-  for (const name of ["cmaps", "standard_fonts"]) {
-    if (!existsSync(join(assets, name)))
-      throw new Error(`the PDF library's ${name} data is missing from ${assets}`);
-  }
-  const pdfjs = await Promise.resolve().then(() => (init_pdf(), {}));
-  const worker = await Promise.resolve().then(() => (init_pdf_worker(), exports_pdf_worker));
-  globalThis.pdfjsWorker = worker;
+async function readPdfPages(bytes, limits, told, assets = assetDirectory()) {
   const started = Date.now();
-  const task = getDocument({
-    data: new Uint8Array(bytes),
-    cMapUrl: `${join(assets, "cmaps")}/`,
-    cMapPacked: true,
-    standardFontDataUrl: `${join(assets, "standard_fonts")}/`,
-    useSystemFonts: false,
-    disableFontFace: true,
-    enableXfa: false,
-    stopAtErrors: true
-  });
+  const { pdfjs, task } = await openPdf(bytes, assets);
   try {
     const document2 = await task.promise;
     if (document2.numPages > limits.pages)
       throw new PdfUnreadable("too_many_pages");
-    const pages = [];
-    const lines = [];
-    const widths = [];
-    const removed = [];
     let size = 0;
+    let pieces = 0;
     for (let number = 1;number <= document2.numPages; number++) {
       if (Date.now() - started > limits.milliseconds)
         throw new PdfUnreadable("too_slow");
       const page = await document2.getPage(number);
       const content = await page.getTextContent({ disableNormalization: true });
-      const read = readPageItems(content.items);
-      removed.push(read.removed);
+      const fixed = new Set(Object.entries(content.styles).filter(([, style]) => style.fontFamily === "monospace").map(([name]) => name));
+      pieces += content.items.length;
+      if (limits.pieces !== undefined && pieces > limits.pieces)
+        throw new PdfUnreadable("too_many_pieces");
+      const read = readPageItems(content.items, fixed);
+      const tables = await readTaggedTables(await page.getStructTree(), async () => (await page.getTextContent({ disableNormalization: true, includeMarkedContent: true })).items);
       size += Buffer.byteLength(read.text) + 1;
       if (size > limits.text_bytes)
         throw new PdfUnreadable("too_much_text");
-      pages.push(read.text);
-      lines.push(read.lines);
-      widths.push(page.view[2] - page.view[0]);
+      told({ page: read.text, lines: read.lines, width: page.view[2] - page.view[0], removed: read.removed, tables }, pieces);
       page.cleanup();
     }
     const labels = await document2.getPageLabels();
     const stated = (await document2.getMetadata()).info ?? {};
     const info = Object.fromEntries(["Title", "Author", "Producer", "Creator"].flatMap((k) => typeof stated[k] === "string" && stated[k].trim() ? [[k.toLowerCase(), stated[k].trim()]] : []));
     return {
-      pages,
-      lines,
-      widths,
-      removed,
       info,
       ...labels ? { embeddedLabels: labels } : {},
-      tool: { name: "pdfjs-dist", version: api_version }
+      tool: { name: "pdfjs-dist", version: pdfjs.version }
     };
   } catch (error) {
     if (error instanceof PdfUnreadable)
@@ -101448,7 +101631,7 @@ async function readPdf(bytes, limits, assets = assetDirectory()) {
 }
 
 // packages/extract/src/pdf-highlight.ts
-import { join as join2 } from "path";
+import { join as join3 } from "path";
 
 // packages/core/src/highlight.ts
 var NO_HIGHLIGHT = {
@@ -101459,7 +101642,7 @@ var NO_HIGHLIGHT = {
   changed: "The file found does not have the recorded SHA-256, so no position is read from it.",
   too_large: "The original is larger than this server reads.",
   unsupported_text: "The quoted words lie in text that was laid out again, such as a table, so their places in the page\u2019s text are not known.",
-  hyphen_split: "The quotation joins, begins, or ends at a word split by a hyphen at a line end, so which printed letters it covers is not marked.",
+  hyphen_split: "The quotation meets a hyphen at a line end where what to mark is not certain: it takes in only part of the split word, or the break holds a number or a dash, crosses to another page or lies in code, or the next line is not plainly the one below. So nothing is marked.",
   page_count: "The PDF does not have the recorded number of pages.",
   unreadable: "The page of the PDF could not be read.",
   text_differs: "The text read again from this page is not exactly the source text\u2019s page, as when the text was corrected, typed, or put in another order. So the positions in the PDF cannot be tied to it.",
@@ -101467,7 +101650,7 @@ var NO_HIGHLIGHT = {
   rotated_text: "Quoted words are rotated, skewed, or mirrored.",
   vertical_text: "Quoted words are set vertically.",
   right_to_left: "A quoted line holds right-to-left text, whose order cannot be tied to places with certainty.",
-  ligature: "A quoted word holds a ligature, one shape for several letters.",
+  ligature: "One shape on the page stands for several quoted characters, and either it is not one of the ligatures ff, fi, fl, ffi, ffl and st, or the quotation takes in only part of it.",
   unclear_positions: "The places of the quoted letters cannot be told with certainty: what is drawn does not agree, letter for letter, with the page\u2019s text.",
   recognition_layer: "The quoted words are invisible text over a picture, on a page that is not read as a scan, since solid pictures cover too little of it or too much of its text is seen. So no place is estimated.",
   no_text_layer: "The page of the PDF has no text layer, as a scan that has not been put through character recognition has none. Nothing is recognized in it, so no place can be estimated.",
@@ -102044,6 +102227,28 @@ async function drawing(pdfjs, page) {
 }
 var marks = (text) => [...cleanText(text.replace(/[\f\0]/g, " "))].filter((c) => !/\s/u.test(c));
 var LIGATURE = /[\uFB00-\uFB4F]/u;
+var LATIN_LIGATURE = /^(?:[\uFB00-\uFB06]|ff|fi|fl|ffi|ffl)$/u;
+var SPLITTING = /^[-\u00AD\u2010\u2011\u00AC]$/u;
+function goesOn(hyphen, next, glyphs) {
+  const { size } = hyphen;
+  const drop = hyphen.y - next.y;
+  if (Math.abs(next.size - size) > size * 0.02 || drop < size * 0.6 || drop > size * 2.2 || next.x >= hyphen.x)
+    return false;
+  const reach = (from, way) => {
+    const level = glyphs.filter((g) => !g.blank && Math.abs(g.y - from.y) <= size * 0.02).sort((a, b) => way * (a.x - b.x));
+    let edge = way > 0 ? from.x + from.advance : from.x;
+    for (const g of level) {
+      const [near, far] = way > 0 ? [g.x, g.x + g.advance] : [g.x + g.advance, g.x];
+      if (way * (far - edge) > 0 && way * (near - edge) <= size)
+        edge = far;
+    }
+    return edge;
+  };
+  const left = reach(hyphen, -1);
+  if (reach(next, 1) <= left)
+    return false;
+  return !glyphs.some((g) => !g.blank && g.size >= size * 0.9 && g.y > next.y + size * 0.4 && g.y < hyphen.y - size * 0.4 && g.x + g.advance > left && g.x < hyphen.x + hyphen.advance);
+}
 function pageRead(pdfjs, page) {
   let content;
   let drawn;
@@ -102056,6 +102261,7 @@ function pageRead(pdfjs, page) {
     drawing: () => drawn ??= drawing(pdfjs, page)
   };
 }
+var asTargeted = (content, target) => target.unspaced ? { ...content, text: content.text.replace(/\s/gu, "") } : content;
 var viewOfPage = (page) => {
   const [x0, y0, x1, y1] = page.view;
   return { x0, y0, x1, y1 };
@@ -102103,7 +102309,7 @@ function quotedGlyphs({ read, text }, glyphs, view, target) {
   return chosen;
 }
 async function place(page, target, once) {
-  const content = await once.content();
+  const content = asTargeted(await once.content(), target);
   const { text } = content;
   if (sha256(text) !== target.text_sha256)
     throw new Refused("text_differs");
@@ -102120,6 +102326,9 @@ async function place(page, target, once) {
   const view = viewOfPage(page);
   const chosen = quotedGlyphs(content, glyphs, view, target);
   const wanted = new Set(chosen.map((c) => c.glyph));
+  const quotedOf = new Map;
+  for (const { glyph } of chosen)
+    quotedOf.set(glyph, (quotedOf.get(glyph) ?? 0) + 1);
   for (const { glyph } of chosen) {
     if (glyph.mode === 3) {
       throw new Refused(paints.some((p) => p.image && meet(p.box, glyph.box)) ? "recognition_layer" : "invisible_text");
@@ -102135,7 +102344,7 @@ async function place(page, target, once) {
     if (glyph.symbols)
       throw new Refused("symbol_font");
     const characters = marks(glyph.unicode);
-    if (characters.length > 1 || LIGATURE.test(glyph.unicode))
+    if ((characters.length > 1 || LIGATURE.test(glyph.unicode)) && !(LATIN_LIGATURE.test(glyph.unicode) && quotedOf.get(glyph) === characters.length))
       throw new Refused("ligature");
     const light = brightness(glyph.fill);
     if (glyph.mode !== 0 || light === undefined || light > DARKEST_SEEN || glyph.fillAlpha < 1 || !glyph.normalBlend || glyph.size < LEAST_SIZE || !glyph.fits || glyph.shapedClip || !inside(glyph.box, glyph.clip, 0.5))
@@ -102146,11 +102355,22 @@ async function place(page, target, once) {
       throw new Refused("unclear_positions");
     }
   }
+  for (let i = 1;i < chosen.length; i++) {
+    const [end, begin] = [chosen[i - 1], chosen[i]];
+    const between = content.text.slice(end.offset + 1, begin.offset);
+    if (!between.includes(`
+`) || !SPLITTING.test(content.text[end.offset]))
+      continue;
+    if (!/^[^\S\n]*\n[^\S\n]*$/u.test(between) || !goesOn(end.glyph, begin.glyph, glyphs.filter((g) => beginsOnPage(g, view))))
+      throw new Refused("hyphen_split");
+  }
   const runs = [];
   for (const { glyph, at } of chosen) {
     const run = runs.at(-1);
-    if (run && run.last === glyph)
+    if (run && run.last === glyph) {
+      run.at = at;
       continue;
+    }
     if (run && at === run.at + 1 && Math.abs(glyph.y - run.last.y) <= glyph.size * 0.02 && Math.abs(glyph.size - run.last.size) <= glyph.size * 0.02) {
       const gap = glyph.x - (run.last.x + run.last.advance);
       if (gap < -0.5 * Math.min(glyph.advance, run.last.advance))
@@ -102248,7 +102468,7 @@ async function pictures(page, paints) {
 async function estimate(page, target, once, why) {
   if (why === "right_to_left" || why === "page_count")
     return noHighlight(why);
-  const [content, { glyphs, paints }] = [await once.content(), await once.drawing()];
+  const [content, { glyphs, paints }] = [asTargeted(await once.content(), target), await once.drawing()];
   const view = viewOfPage(page);
   const images = await pictures(page, paints);
   if (shareOfPage(images.map((p) => p.box), view) < SCAN.images)
@@ -102299,9 +102519,9 @@ async function locateOnPage(bytes, target, assets = assetDirectory()) {
   globalThis.pdfjsWorker = worker;
   const task = pdfjs.getDocument({
     data: new Uint8Array(bytes),
-    cMapUrl: `${join2(assets, "cmaps")}/`,
+    cMapUrl: `${join3(assets, "cmaps")}/`,
     cMapPacked: true,
-    standardFontDataUrl: `${join2(assets, "standard_fonts")}/`,
+    standardFontDataUrl: `${join3(assets, "standard_fonts")}/`,
     useSystemFonts: false,
     fontExtraProperties: true,
     disableFontFace: true,
@@ -102346,11 +102566,16 @@ async function locateOnPage(bytes, target, assets = assetDirectory()) {
 }
 
 // packages/cli/src/memory-guard.ts
-var GUARD = `onmessage = (event) => {
-  const look = () => { if (process.memoryUsage.rss() > event.data) process.kill(process.pid, "SIGKILL"); };
+var GUARD = `let most;
+const look = () => { if (process.memoryUsage.rss() > most) process.kill(process.pid, "SIGKILL"); };
+onmessage = (event) => {
+  const first = most === undefined;
+  most = event.data;
   look();
-  setInterval(look, 5);
-  postMessage("watching");
+  if (first) {
+    setInterval(look, 5);
+    postMessage("watching");
+  }
 };`;
 function guard(most) {
   return new Promise((resolve, reject) => {
@@ -102363,10 +102588,211 @@ function guard(most) {
     thread.addEventListener("close", lost);
     thread.addEventListener("message", () => {
       watching = true;
-      resolve();
+      resolve((next) => thread.postMessage(next));
     });
     thread.postMessage(most);
   });
+}
+
+// packages/extract/src/pdf-facts.ts
+class PdfFactsRefused extends Error {
+  problem;
+  constructor(problem, detail = "") {
+    super(detail || problem);
+    this.problem = problem;
+  }
+}
+var marks2 = (text) => [...text.replace(/\s/gu, "")].length;
+var readable = (text) => text.replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, "\uFFFD");
+function turned(item) {
+  const [a, b, , d] = item.transform;
+  return item.dir === "ttb" || a <= 0 || d <= 0 || Math.abs(b) > Math.abs(a) * 0.01;
+}
+function linesOf(content) {
+  const read = readPageItems(content);
+  const lines = [{ items: [], text: "" }];
+  let returned = 0;
+  let stamped = 0;
+  for (const [i, item] of read.items.entries()) {
+    const line = lines.at(-1);
+    const piece = readable(read.kept[i]);
+    returned += marks2(readable(item.str));
+    stamped += marks2(readable(item.str)) - marks2(piece);
+    if (piece !== "") {
+      const [a, b, , d, x, y] = item.transform;
+      const placed = { text: piece, x, y, width: item.width, size: Math.hypot(a, b) || Math.abs(d) };
+      if (piece.trim() !== "" && turned(item))
+        placed.turned = true;
+      line.items.push(placed);
+      line.text += piece;
+    }
+    if (item.hasEOL)
+      lines.push({ items: [], text: "" });
+  }
+  return { lines: lines.filter((l) => l.text.trim() !== ""), returned, stamped, stamps: read.removed.map((r) => r.rule) };
+}
+var SHOWS = new Set(["showText", "showSpacedText", "nextLineShowText", "nextLineSetSpacingShowText"]);
+var IMAGES = new Set([
+  "paintImageXObject",
+  "paintInlineImageXObject",
+  "paintInlineImageXObjectGroup",
+  "paintImageXObjectRepeat",
+  "paintImageMaskXObject",
+  "paintImageMaskXObjectGroup",
+  "paintImageMaskXObjectRepeat",
+  "paintSolidColorImageMask"
+]);
+function drawn(pdfjs, list) {
+  const name = new Map(Object.entries(pdfjs.OPS).map(([key, value]) => [value, key]));
+  let mode = 0;
+  const saved = [];
+  let invisible = 0;
+  let images = 0;
+  let shapes = false;
+  for (let at = 0;at < list.fnArray.length; at++) {
+    const op = name.get(list.fnArray[at]) ?? "";
+    const args = list.argsArray[at];
+    if (op === "save" || op === "paintFormXObjectBegin")
+      saved.push(mode);
+    else if (op === "restore" || op === "paintFormXObjectEnd")
+      mode = saved.pop() ?? mode;
+    else if (op === "setTextRenderingMode")
+      mode = args[0];
+    else if (SHOWS.has(op) && (mode === 3 || mode === 7)) {
+      for (const glyph of args.flat()) {
+        if (typeof glyph === "object" && glyph !== null)
+          invisible += marks2(String(glyph.unicode ?? ""));
+      }
+    } else if (IMAGES.has(op))
+      images++;
+    else if (op === "shadingFill")
+      shapes = true;
+    else if (op === "constructPath" && name.get(args[0]) !== "endPath")
+      shapes = true;
+  }
+  return { invisible, images, paints: images > 0 || shapes };
+}
+var rectOf = (rect) => {
+  const [ax = 0, ay = 0, bx = 0, by = 0] = rect ?? [];
+  return { x0: Math.min(ax, bx), y0: Math.min(ay, by), x1: Math.max(ax, bx), y1: Math.max(ay, by) };
+};
+var stringOf = (value) => Array.isArray(value) ? value.map(stringOf).filter(Boolean).join(", ") : typeof value === "string" ? value : "";
+function annotationText(note) {
+  const plain = stringOf(note.contentsObj?.str);
+  if (plain.trim() !== "")
+    return plain;
+  const shown = Array.isArray(note.textContent) ? note.textContent.join(`
+`) : "";
+  return shown.trim() !== "" ? shown : stringOf(note.richText?.str);
+}
+function sortAnnotations(page, notes) {
+  const sorted = { comments: [], forms: [], links: [], attachments: [], paints: false };
+  for (const note of notes) {
+    const rect = rectOf(note.rect);
+    const subtype = String(note.subtype ?? "Unknown");
+    if (subtype === "Link") {
+      const address = stringOf(note.url) || stringOf(note.unsafeUrl);
+      sorted.links.push({ page, rect, ...address ? { address } : {} });
+      continue;
+    }
+    if (note.hasAppearance && subtype !== "Popup")
+      sorted.paints = true;
+    if (subtype === "Widget") {
+      const value = stringOf(note.fieldValue);
+      if (value !== "" && value !== "Off")
+        sorted.forms.push({ page, rect, name: stringOf(note.fieldName), value });
+      continue;
+    }
+    if (subtype === "Popup")
+      continue;
+    if (subtype === "FileAttachment")
+      sorted.attachments.push({ page, name: stringOf(note.file?.filename) });
+    const author = stringOf(note.titleObj?.str);
+    const date = stringOf(note.modificationDate) || stringOf(note.creationDate);
+    const text = annotationText(note);
+    if (subtype === "FileAttachment" && text === "")
+      continue;
+    sorted.comments.push({ page, subtype, rect, text, ...author ? { author } : {}, ...date ? { date } : {} });
+  }
+  return sorted;
+}
+async function readPdfFacts(bytes, limits, assets = assetDirectory()) {
+  const started = Date.now();
+  const { pdfjs, task } = await openPdf(bytes, assets, true);
+  try {
+    const document2 = await task.promise;
+    if (document2.numPages > limits.pages)
+      throw new PdfFactsRefused("too_many_pages");
+    const facts = { pages: [], annotations: [], forms: [], links: [], attachments: [], layers: [], info: {}, tool: { name: "pdfjs-dist", version: pdfjs.version } };
+    let size = 0;
+    let pieces = 0;
+    let annotations = 0;
+    for (let number = 1;number <= document2.numPages; number++) {
+      if (Date.now() - started > limits.milliseconds)
+        throw new PdfFactsRefused("too_slow");
+      const page = await document2.getPage(number);
+      const content = (await page.getTextContent({ disableNormalization: true })).items;
+      pieces += content.filter((i) => typeof i.str === "string").length;
+      if (pieces > limits.pieces)
+        throw new PdfFactsRefused("too_many_pieces");
+      const read = linesOf(content);
+      size += read.lines.reduce((n, l) => n + Buffer.byteLength(l.text) + 1, 0);
+      if (size > limits.text_bytes)
+        throw new PdfFactsRefused("too_much_text");
+      const notes = await page.getAnnotations({ intent: "any" });
+      annotations += notes.length;
+      if (annotations > limits.annotations)
+        throw new PdfFactsRefused("too_many_annotations");
+      const sorted = sortAnnotations(number, notes);
+      const operators = await page.getOperatorList({ annotationMode: pdfjs.AnnotationMode.DISABLE });
+      const painted = drawn(pdfjs, operators);
+      const [x0, y0, x1, y1] = page.view;
+      const state = read.lines.length === 0 ? painted.paints || sorted.paints ? "no_text" : "blank" : painted.invisible > 0 ? "invisible_text" : "converted";
+      const made = {
+        state,
+        width: x1 - x0,
+        height: y1 - y0,
+        rotated: page.rotate % 360 !== 0,
+        lines: state === "converted" ? read.lines : [],
+        returned: read.returned,
+        stamped: read.stamped,
+        stamps: read.stamps,
+        invisible: painted.invisible,
+        images: painted.images
+      };
+      facts.pages.push(made);
+      facts.annotations.push(...sorted.comments);
+      facts.forms.push(...sorted.forms);
+      facts.links.push(...sorted.links);
+      facts.attachments.push(...sorted.attachments);
+      page.cleanup();
+    }
+    const attached = await document2.getAttachments();
+    for (const [key, spec] of attached instanceof Map ? attached : Object.entries(attached ?? {})) {
+      facts.attachments.push({ name: spec.filename || key });
+    }
+    const layers = await document2.getOptionalContentConfig();
+    facts.layers = [...layers].map(([id, group]) => group.name || id);
+    const stated = (await document2.getMetadata()).info ?? {};
+    for (const [from, to] of [["Producer", "producer"], ["Creator", "creator"]]) {
+      const value = stated[from];
+      if (typeof value === "string" && value.trim())
+        facts.info[to] = value.trim();
+    }
+    if (Date.now() - started > limits.milliseconds)
+      throw new PdfFactsRefused("too_slow");
+    return facts;
+  } catch (error) {
+    if (error instanceof PdfFactsRefused)
+      throw error;
+    if (error instanceof PdfUnreadable)
+      throw new PdfFactsRefused(error.problem, error.message);
+    if (error.name === "PasswordException")
+      throw new PdfFactsRefused("encrypted");
+    throw new PdfFactsRefused("damaged", error instanceof Error ? error.message : "");
+  } finally {
+    await task.destroy();
+  }
 }
 
 // packages/cli/src/highlight-worker.ts
@@ -102379,14 +102805,38 @@ async function loadQuietly() {
     Object.assign(console, { log, warn });
   }
 }
+var BATCH = 50;
 async function whole(work) {
   try {
-    await guard(work.memory);
+    const bound = await guard(work.memory);
     if (work.loadedBefore)
       await loadQuietly();
-    return { text: await readPdf(work.bytes, work.limits) };
+    let pages = [];
+    const rest = await readPdfPages(work.bytes, work.limits, (page, pieces) => {
+      pages.push(page);
+      if (work.held_per_piece)
+        bound(Math.max(1, work.memory - pieces * work.held_per_piece));
+      if (pages.length >= BATCH) {
+        process.send({ pages });
+        pages = [];
+      }
+    });
+    if (pages.length > 0)
+      process.send({ pages });
+    return { rest };
   } catch (error) {
     if (error instanceof PdfUnreadable)
+      return { problem: error.problem };
+    return { failed: error instanceof Error ? error.message : String(error) };
+  }
+}
+async function facts(work) {
+  try {
+    await guard(work.memory);
+    await loadQuietly();
+    return { facts: await readPdfFacts(work.bytes, work.limits) };
+  } catch (error) {
+    if (error instanceof PdfFactsRefused)
       return { problem: error.problem };
     return { failed: error instanceof Error ? error.message : String(error) };
   }
@@ -102394,5 +102844,5 @@ async function whole(work) {
 var page = (work) => guard(work.memory).then(() => locateOnPage(work.bytes, work.target)).catch(() => noHighlight("failed"));
 process.on("disconnect", () => process.exit(0));
 process.once("message", (work) => {
-  ("limits" in work ? whole(work) : page(work)).then((answer) => process.send(answer));
+  ("job" in work ? facts(work) : ("limits" in work) ? whole(work) : page(work)).then((answer) => process.send(answer));
 });
