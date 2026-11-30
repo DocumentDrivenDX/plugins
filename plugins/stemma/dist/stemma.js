@@ -58889,7 +58889,8 @@ async function obtainTypst(data, say) {
     const digest = createHash5("sha256").update(readFileSync8(file)).digest("hex");
     if (digest !== a.sha256)
       throw new TypstUnavailable("The Typst archive does not match its pinned digest, so nothing was unpacked or run.");
-    const unpack = Bun.spawnSync(["tar", "-xf", file, "-C", work], { stdout: "pipe", stderr: "pipe" });
+    const tar = process.platform === "win32" ? join12(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+    const unpack = Bun.spawnSync([tar, "-xf", file, "-C", work], { stdout: "pipe", stderr: "pipe" });
     if (unpack.exitCode !== 0)
       throw new TypstUnavailable(`The Typst archive could not be unpacked with tar: ${unpack.stderr.toString().trim()}`);
     rmSync7(join12(dir, a.name), { recursive: true, force: true });
@@ -59942,7 +59943,7 @@ import { join as join14, resolve as resolve5 } from "path";
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.24",
+  version: "0.0.25",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
@@ -61588,11 +61589,17 @@ function refusal(status, code, message) {
 }
 var BAD = refusal(400, "bad_request", "The request body is not what this call takes.");
 var MOST_ANSWER_BYTES = 8 * 1024 * 1024;
-var BOUNDED = new Set(["query", "arras", "search", "trace"]);
+var BOUNDED = new Set(["query", "arras", "search", "trace", "documents", "document", "document-text"]);
 var TOO_LARGE = refusal(422, "answer_too_large", "The answer would be larger than the server sends. Ask for less at once; the Search view lists matches a page at a time.");
 var SEARCH_KEYS2 = new Set(["text", "type", "offset", "limit"]);
 // packages/server/src/highlighter.ts
 import { createHash as createHash6 } from "crypto";
+
+// packages/core/src/memory-end.ts
+var MEMORY_EXIT = 137;
+var endedForMemory = (signal, code, platform = process.platform) => signal === "SIGKILL" || platform === "win32" && code === MEMORY_EXIT;
+
+// packages/server/src/highlighter.ts
 var HIGHLIGHT_LIMITS = { ms: 20000, waiting: 8, memory: 1536 * 1024 * 1024 };
 function createHighlighter(command, limits = {}) {
   const bounds = { ...HIGHLIGHT_LIMITS, ...limits };
@@ -61618,9 +61625,11 @@ function createHighlighter(command, limits = {}) {
         end();
       },
       onExit(done) {
-        clearTimeout(timer);
-        stop = undefined;
-        resolve(answer ?? noHighlight(late ? "too_slow" : !ended && done.signalCode === "SIGKILL" ? "too_much_memory" : "failed"));
+        queueMicrotask(() => {
+          clearTimeout(timer);
+          stop = undefined;
+          resolve(answer ?? noHighlight(late ? "too_slow" : !ended && endedForMemory(done.signalCode, done.exitCode) ? "too_much_memory" : "failed"));
+        });
       }
     });
     const timer = setTimeout(() => {
@@ -61792,7 +61801,10 @@ var SNAPSHOT_CALLS = {
   "/api/original-page": "original-page",
   "/api/maps": "maps",
   "/api/sentences": "sentences",
-  "/api/trace": "trace"
+  "/api/trace": "trace",
+  "/api/documents": "documents",
+  "/api/document": "document",
+  "/api/document-text": "document-text"
 };
 var CALLS = new Set(["/api/session", "/api/status", "/original", "/api/original-highlight", "/api/pages", "/api/pages-pdf", "/pdfjs-data", ...Object.keys(SNAPSHOT_CALLS)]);
 var ONCE = ["host", "origin", "content-type", "content-length", "transfer-encoding", REQUEST_HEADER, NONCE_HEADER, MAC_HEADER];
@@ -62632,9 +62644,9 @@ function createPreviewer(command, project, limits = {}, temporary = tmpdir5) {
       if (answer.state === "unavailable" && PASSING.has(answer.reason))
         mine.until = Date.now() + bounds.againMs;
     };
-    const finish = (signal) => {
+    const finish = (signal, code = null) => {
       try {
-        answerFrom(signal);
+        answerFrom(signal, code);
       } finally {
         try {
           remove(directory);
@@ -62646,7 +62658,7 @@ function createPreviewer(command, project, limits = {}, temporary = tmpdir5) {
         }
       }
     };
-    const answerFrom = (signal) => {
+    const answerFrom = (signal, code) => {
       if (reply && "unavailable" in reply)
         answered(failed(reply.unavailable.reason, reply.unavailable.why));
       else if (reply) {
@@ -62660,7 +62672,7 @@ function createPreviewer(command, project, limits = {}, temporary = tmpdir5) {
         }
       } else if (why === "too_slow")
         answered(failed("too_slow", `The preview took more than ${Math.round(bounds.ms / 1000)} seconds, so it was ended. \`build draft\` has no such limit.`));
-      else if (signal === "SIGKILL")
+      else if (endedForMemory(signal, code))
         answered(failed("too_much_memory", "The preview's process was ended, as when it passes its memory limit. `build draft` has no such limit."));
       else
         answered(failed("failed", "The preview's process ended without an answer, which may be a Stemma defect."));
@@ -62679,10 +62691,12 @@ function createPreviewer(command, project, limits = {}, temporary = tmpdir5) {
         },
         onExit(done) {
           over = true;
-          clearTimeout(timer);
-          if (!reply)
-            endGroup(done.pid);
-          finish(typeof done.signalCode === "string" ? done.signalCode : null);
+          queueMicrotask(() => {
+            clearTimeout(timer);
+            if (!reply)
+              endGroup(done.pid);
+            finish(typeof done.signalCode === "string" ? done.signalCode : null, done.exitCode);
+          });
         }
       });
       mine.end = () => {
@@ -63009,7 +63023,13 @@ function builtPdf(root, kind, wanted, identity) {
 
 // packages/cli/src/runtime.ts
 var PINNED_BUN = "1.4.5";
-var ISOLATION_FLAGS = ["--no-install", "--no-env-file", "--config=/dev/null"];
+var NO_CONFIG_FLAG = `--config=${process.platform === "win32" ? "NUL" : "/dev/null"}`;
+var ISOLATION_FLAGS = ["--no-install", "--no-env-file", NO_CONFIG_FLAG];
+function startedWith(flag, flags, platform = process.platform) {
+  if (platform !== "win32")
+    return flags.includes(flag);
+  return flags.some((given) => given.toLowerCase() === flag.toLowerCase());
+}
 var LAUNCHER_HELP = `Run it through the plugin's launcher, scripts/stemma.sh, which fetches and uses Bun ${PINNED_BUN}. Nothing was checked.`;
 function runtimeProblem(version, flags) {
   if (version !== PINNED_BUN)
@@ -63785,8 +63805,10 @@ function readInOwnProcess(command, given) {
         end();
       },
       onExit(done) {
-        clearTimeout(timer);
-        resolve(reply ?? (late ? { problem: "too_slow" } : !ended && done.signalCode === "SIGKILL" ? { problem: "too_much_memory" } : { failed: `The process reading the PDF ended without an answer (${done.signalCode ?? `exit ${done.exitCode}`}).` }));
+        queueMicrotask(() => {
+          clearTimeout(timer);
+          resolve(reply ?? (late ? { problem: "too_slow" } : !ended && endedForMemory(done.signalCode, done.exitCode) ? { problem: "too_much_memory" } : { failed: `The process reading the PDF ended without an answer (${done.signalCode ?? `exit ${done.exitCode}`}).` }));
+        });
       }
     });
     const timer = setTimeout(() => {
@@ -74501,7 +74523,7 @@ function version(options) {
   return 0;
 }
 function doctor(options) {
-  const flags = Object.fromEntries(ISOLATION_FLAGS.map((f) => [f, process.execArgv.includes(f)]));
+  const flags = Object.fromEntries(ISOLATION_FLAGS.map((f) => [f, startedWith(f, process.execArgv)]));
   const root = options.project ? resolve16(options.project) : undefined;
   const project = root ?? "";
   const versions = tools();
@@ -74514,7 +74536,7 @@ function doctor(options) {
     project,
     start_flags: flags,
     platform: `${process.platform}-${process.arch}`,
-    platform_status: "Development tests have run on macOS (Apple silicon) only. No release has been observed in a desktop app; other systems are untested.",
+    platform_status: "Development tests run on macOS, Linux and Windows build machines, with some tests skipped on Linux and more on Windows. No release has been observed in a desktop app.",
     source_limits: LIMITS,
     word_limits: WORD_LIMITS,
     pdf_manuscript_limits: PDF_MANUSCRIPT_LIMITS,

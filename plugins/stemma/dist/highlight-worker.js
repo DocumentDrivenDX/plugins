@@ -102565,9 +102565,16 @@ async function locateOnPage(bytes, target, assets = assetDirectory()) {
   }
 }
 
+// packages/core/src/memory-end.ts
+var MEMORY_EXIT = 137;
+
 // packages/cli/src/memory-guard.ts
-var GUARD = `let most;
-const look = () => { if (process.memoryUsage.rss() > most) process.kill(process.pid, "SIGKILL"); };
+var END = process.platform === "win32" ? `const { dlopen } = require("bun:ffi");
+const system = dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "i64" }, TerminateProcess: { args: ["i64", "u32"], returns: "i32" } }).symbols;
+const end = () => system.TerminateProcess(system.GetCurrentProcess(), ${MEMORY_EXIT});` : `const end = () => process.kill(process.pid, "SIGKILL");`;
+var GUARD = `${END}
+const look = () => { if (process.memoryUsage.rss() > most) end(); };
+let most;
 onmessage = (event) => {
   const first = most === undefined;
   most = event.data;

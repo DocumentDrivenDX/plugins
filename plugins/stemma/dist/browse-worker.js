@@ -35618,6 +35618,226 @@ var emptyManuscript = (state, why) => ({
   problems: []
 });
 var runInQuotation = (text) => text.replaceAll("\u201C", "\u2018").replaceAll("\u201D", "\u2019");
+// packages/core/src/evidence-documents.ts
+var MOST_DOCUMENT_ROWS = 500;
+var text2 = (value) => typeof value === "string" && value !== "" ? value : undefined;
+var field = (name, value) => text2(value) === undefined ? {} : { [name]: value };
+function anchorOf(line) {
+  const fields = new Map(line.split("; ").map((pair) => {
+    const at = pair.indexOf(": ");
+    return [pair.slice(0, at), pair.slice(at + 2)];
+  }));
+  const whole = (name) => /^\d+$/.test(fields.get(name) ?? "") ? Number(fields.get(name)) : undefined;
+  const [index, start, end, stream] = [whole("index"), whole("start"), whole("end"), fields.get("stream")];
+  return index === undefined || start === undefined || end === undefined || stream !== "main" && stream !== "notes" ? undefined : { index, stream, start, end };
+}
+var compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+var fold2 = (value) => value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+function reportPlaces(view) {
+  const found = new Map;
+  if (!view || view.state !== "read")
+    return found;
+  const blocks = view.blocks.length || 1;
+  const noteAt = new Map;
+  const use = (id, at, note) => {
+    const quotation = Object.hasOwn(view.quotations, id) ? view.quotations[id] : undefined;
+    const had = found.get(id) ?? { ...quotation?.text === undefined ? {} : { words: quotation.text }, notes: [], in_text: false, at };
+    if (note === undefined)
+      had.in_text = true;
+    else if (!had.notes.includes(note))
+      had.notes.push(note);
+    had.at = Math.min(had.at, at);
+    found.set(id, had);
+  };
+  const walk = (parts, at, note) => {
+    for (const part of parts) {
+      if (part.kind === "quotation")
+        use(part.id, at, note);
+      if (part.kind === "note" && !noteAt.has(part.number))
+        noteAt.set(part.number, at);
+    }
+  };
+  view.blocks.forEach((block, i) => block.kind === "text" && walk(block.parts, i / blocks));
+  for (const note of view.notes) {
+    const at = noteAt.get(note.number) ?? 1;
+    for (const citation of note.citations)
+      for (const id of citation.quotations)
+        use(id, at, note.number);
+    if (note.comment)
+      walk(note.comment, at, note.number);
+  }
+  return found;
+}
+
+class EvidenceDocuments {
+  summaries;
+  bySource = new Map;
+  found = new Map;
+  passageSource = new Map;
+  constructor(records, manuscript) {
+    const entities = new Map;
+    const links = new Map;
+    for (const record of records) {
+      if (record.relationship !== undefined) {
+        const list = links.get(record.relationship) ?? [];
+        list.push([String(record.source), String(record.target)]);
+        links.set(record.relationship, list);
+      } else if (record.key !== undefined && record.type !== undefined)
+        entities.set(record.key, record);
+    }
+    const props = (key) => key === undefined ? {} : entities.get(key)?.properties ?? {};
+    const ofType = (type) => [...entities.values()].filter((e) => e.type === type).map((e) => e.key);
+    const along = (name, inverse = false) => {
+      const map = new Map;
+      for (const [from, to] of links.get(name) ?? []) {
+        const [a, b] = inverse ? [to, from] : [from, to];
+        map.set(a, [...map.get(a) ?? [], b]);
+      }
+      return map;
+    };
+    const passageSource = along("passageSourceSource");
+    const passageText = along("passageTextSourceText");
+    const citationsOf = along("citationPassagePassage", true);
+    const notesOf = along("notePassagesPassage", true);
+    const attestationsOf = along("attestationEvidenceNote", true);
+    const claimOf = along("attestationClaimClaim");
+    const report = reportPlaces(manuscript);
+    const reportOf = new Map;
+    for (const [quotation, place] of report) {
+      const view = manuscript.quotations[quotation].view;
+      for (const passage of new Set(view.passages.map((p) => p.passage)))
+        reportOf.set(passage, [...reportOf.get(passage) ?? [], { quotation, ...place }]);
+    }
+    const chaptersOf = new Map;
+    const chapters = manuscript?.chapters?.state === "read" ? manuscript.chapters : undefined;
+    const noteCount = chapters?.notes.length || 1;
+    for (const note of chapters?.notes ?? []) {
+      note.citations.forEach((citation, index) => {
+        for (const passage of new Set(citation.view.passages.map((p) => p.passage))) {
+          chaptersOf.set(passage, [...chaptersOf.get(passage) ?? [], {
+            note: note.number,
+            citation: index,
+            label: note.label,
+            ...citation.sentence === undefined ? {} : { sentence: citation.sentence },
+            at: (note.number - 1) / noteCount
+          }]);
+        }
+      });
+    }
+    const passagesBySource = new Map;
+    for (const id of ofType("Passage")) {
+      const p = props(id);
+      const anchor = (Array.isArray(p.anchor) ? p.anchor : []).flatMap((line) => typeof line === "string" ? anchorOf(line) ?? [] : []);
+      const label = text2(p.locatorLabel);
+      const value = text2(p.locatorValue);
+      const passage = {
+        id,
+        ...passageText.get(id)?.[0] === undefined ? {} : { text: passageText.get(id)[0] },
+        anchor,
+        ...label && value ? { locator: { label, value } } : {},
+        ...field("words", p.quoteExact),
+        report: reportOf.get(id) ?? [],
+        chapters: chaptersOf.get(id) ?? [],
+        citations: (citationsOf.get(id) ?? []).sort(compare).map((c) => {
+          const cp = props(c);
+          return { id: c, ...field("key", cp.recordKey), ...field("sentence", cp.sentenceText) };
+        }),
+        notes: (notesOf.get(id) ?? []).sort(compare).map((n) => ({
+          id: n,
+          ...field("text", props(n).body),
+          claims: [...new Set((attestationsOf.get(n) ?? []).flatMap((a) => claimOf.get(a) ?? []))].sort(compare).map((c) => ({ id: c, ...field("text", props(c).text) }))
+        }))
+      };
+      const source = passageSource.get(id)?.[0];
+      if (source !== undefined)
+        passagesBySource.set(source, [...passagesBySource.get(source) ?? [], passage]);
+    }
+    const filesOf = along("sourceTextSourceSource", true);
+    for (const [source, list] of passagesBySource)
+      for (const p of list)
+        this.passageSource.set(p.id, source);
+    for (const id of ofType("Source")) {
+      const p = props(id);
+      const files = (filesOf.get(id) ?? []).sort(compare).map((t) => {
+        const tp = props(t);
+        return { id: t, ...field("title", tp.heading), ...typeof tp.paged === "boolean" ? { paged: tp.paged } : {} };
+      });
+      const order = new Map(files.map((f, i) => [f.id, i]));
+      const passages = (passagesBySource.get(id) ?? []).sort((a, b) => (order.get(a.text ?? "") ?? files.length) - (order.get(b.text ?? "") ?? files.length) || (a.anchor[0]?.stream === b.anchor[0]?.stream ? 0 : a.anchor[0]?.stream === "notes" ? 1 : -1) || (a.anchor[0]?.index ?? 0) - (b.anchor[0]?.index ?? 0) || (a.anchor[0]?.start ?? 0) - (b.anchor[0]?.start ?? 0) || compare(a.id, b.id));
+      const usedBy = (q) => q.report.length + q.chapters.length;
+      const summary = {
+        id,
+        ...field("key", p.citationKey),
+        ...field("title", p.heading),
+        ...field("kind", p.recordType),
+        passages: passages.length,
+        used: passages.filter((q) => usedBy(q) + q.citations.length + q.notes.length > 0).length,
+        places: passages.reduce((n, q) => n + usedBy(q), 0),
+        at: passages.flatMap((q) => [...q.report, ...q.chapters].map((u) => Math.round(u.at * 1000) / 1000)).sort((a, b) => a - b),
+        texts: files.length
+      };
+      this.bySource.set(id, { summary, files, passages });
+      this.found.set(id, fold2([summary.title, summary.key, id].filter(Boolean).join(" ")));
+    }
+    const rank = (s) => s.places > 0 ? 0 : s.used > 0 ? 1 : 2;
+    this.summaries = [...this.bySource.values()].map((s) => s.summary).sort((a, b) => rank(a) - rank(b) || compare(fold2(a.title ?? a.key ?? a.id), fold2(b.title ?? b.key ?? b.id)) || compare(a.id, b.id));
+  }
+  get count() {
+    return this.summaries.length;
+  }
+  page({ text: words = "", offset = 0, limit = 100 }) {
+    const asked = fold2(words).split(/\s+/u).filter(Boolean);
+    const matching = asked.length === 0 ? this.summaries : this.summaries.filter((s) => asked.every((w) => this.found.get(s.id).includes(w)));
+    const most = Math.max(1, Math.min(limit, MOST_DOCUMENT_ROWS));
+    return { total: matching.length, offset, sources: matching.slice(offset, offset + most) };
+  }
+  document(id) {
+    const found = this.bySource.get(id);
+    return found && { source: found.summary, files: found.files, passages: found.passages };
+  }
+  sourceOf(passage) {
+    return this.passageSource.get(passage);
+  }
+}
+// packages/core/src/document-text.ts
+function markable(passage, view) {
+  return view !== undefined && view.kind === "passage" && view.id === passage.id && view.state === "highlighted" && view.segments.length === passage.anchor.length && view.segments.every((s, k) => s.index === passage.anchor[k].index && s.stream === passage.anchor[k].stream);
+}
+// packages/core/src/document-file.ts
+var MOST_DOCUMENT_UNITS = 3000000;
+function documentFileText(corpus, text, passages, viewOf, most = MOST_DOCUMENT_UNITS, texts = new SourceTexts(corpus)) {
+  const view = texts.view(text);
+  if (!view)
+    return;
+  const parts = [];
+  let used = 0;
+  let left = 0;
+  const marking = passages.filter((p) => p.text === text).flatMap((p) => {
+    const own = viewOf(p.id);
+    return markable(p, own) ? [{ passage: p, view: own }] : [];
+  });
+  for (const stream of ["main", "notes"]) {
+    for (const part of view.parts) {
+      const words = part.streams[stream];
+      if (!words)
+        continue;
+      if (used + words.length > most) {
+        left++;
+        continue;
+      }
+      used += words.length;
+      const marks = marking.flatMap(({ passage, view: own }) => passage.anchor.flatMap((a, k) => {
+        if (a.index !== part.index || a.stream !== stream)
+          return [];
+        const from = slicePoints(words, 0, a.start).length;
+        const quoted = own.segments[k].quoted;
+        return words.startsWith(quoted, from) && quoted.length > 0 ? [{ passage: passage.id, from, to: from + quoted.length }] : [];
+      }));
+      parts.push({ index: part.index, stream, place: `${stream === "notes" ? "notes on " : ""}${placeOf(view, part.index)}`, runs: [{ text: words, marks }] });
+    }
+  }
+  return { text, whole: true, paged: view.paged, parts, ...left > 0 ? { parts_left_out: left } : {} };
+}
 // packages/core/src/rounds.ts
 var LIST_REASONS = new Set(["list_entry", "list_entry_unread", "list_entry_several", "again_list_entry"]);
 var WORDS_OF_CITING = new Set(["p", "pp", "page", "pages", "and", "et", "al", "ibid", "ibidem", "n", "d"]);
@@ -36285,7 +36505,7 @@ function manuscriptFile(made, sources, cap = MANUSCRIPT_CAP) {
 
 // packages/graph/src/reviewer.ts
 var NAME_PARTS = { family: "meta", given: "meta", particle: "meta", suffix: "meta", literal: "meta" };
-var text2 = (kind) => ({ value: kind, lang: "meta", variants: { kind: "meta", value: kind, lang: "meta", scheme: "meta" } });
+var text3 = (kind) => ({ value: kind, lang: "meta", variants: { kind: "meta", value: kind, lang: "meta", scheme: "meta" } });
 var DATE = { edtf: "meta", calendar: "meta", as_printed: "meta", literal: "meta" };
 var LOCATOR = { label: "meta", value: "meta", end: "meta", page_index: "meta" };
 var IDENTIFIERS = { scheme: "meta", value: "meta" };
@@ -36298,7 +36518,7 @@ var REVIEWER_ALLOW = {
   citation: { chapter: "meta", key: "meta", source: "meta", locator: LOCATOR, claims: "meta", passage: "meta", intake: "meta" },
   claim: { text: "prose", role: "meta", confidence: "meta", reason: "prose", chapters: "meta", constructs: "meta", methods: "meta", own: "meta", review: REVIEW },
   construct: {
-    label: text2("prose"),
+    label: text3("prose"),
     ownership: "meta",
     definition: "prose",
     originators: "meta",
@@ -36323,16 +36543,16 @@ var REVIEWER_ALLOW = {
     evidence: "meta",
     review: REVIEW
   },
-  place_name: { place: "meta", name: text2("meta"), period: DATE, evidence: "meta", review: REVIEW },
+  place_name: { place: "meta", name: text3("meta"), period: DATE, evidence: "meta", review: REVIEW },
   source: {
     citation_key: "meta",
     type: "meta",
     subtype: "meta",
-    title: text2("meta"),
+    title: text3("meta"),
     contributions: { lid: "meta", role: "meta", agent: "meta", as_printed: NAME_PARTS },
     issued: DATE,
     dates: { variable: "meta", date: DATE },
-    bib: { name: "meta", value: text2("meta") },
+    bib: { name: "meta", value: text3("meta") },
     identifiers: IDENTIFIERS,
     relations: { lid: "meta", type: "meta", target: "meta" },
     extents: { label: "meta", first: "meta", last: "meta" },
@@ -36989,7 +37209,7 @@ var INHERITED = [
   "collection-number",
   "number-of-volumes"
 ];
-var text3 = (value) => isObject(value) && typeof value.value === "string" ? value.value : typeof value === "string" ? value : undefined;
+var text4 = (value) => isObject(value) && typeof value.value === "string" ? value.value : typeof value === "string" ? value : undefined;
 function dateParts(edtf) {
   const one = (s) => {
     const m = /^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?$/.exec(s);
@@ -37021,7 +37241,7 @@ function own(record) {
   const item = {};
   if (typeof record.type === "string")
     item.type = record.type;
-  const title = text3(record.title);
+  const title = text4(record.title);
   if (title)
     item.title = title;
   Object.assign(item, names2(record));
@@ -37038,7 +37258,7 @@ function own(record) {
     }
   }
   for (const b of Array.isArray(record.bib) ? record.bib.filter(isObject) : []) {
-    const value = text3(b.value);
+    const value = text4(b.value);
     if (typeof b.name === "string" && value !== undefined)
       item[b.name] = value;
   }
@@ -53780,7 +54000,8 @@ var isObject2 = (value) => typeof value === "object" && value !== null && !Array
 var BAD = refusal(400, "bad_request", "The request body is not what this call takes.");
 var WORDS_AROUND = 400;
 var MOST_ANSWER_BYTES = 8 * 1024 * 1024;
-var BOUNDED = new Set(["query", "arras", "search", "trace"]);
+var BOUNDED = new Set(["query", "arras", "search", "trace", "documents", "document", "document-text"]);
+var LONGEST_NAME = 200;
 var TOO_LARGE = refusal(422, "answer_too_large", "The answer would be larger than the server sends. Ask for less at once; the Search view lists matches a page at a time.");
 var SEARCH_KEYS = new Set(["text", "type", "offset", "limit"]);
 var wholeFrom = (value, least, most) => Number.isSafeInteger(value) && value >= least && value <= most;
@@ -53795,6 +54016,8 @@ async function answersOf(data, mostBytes = MOST_ANSWER_BYTES) {
   const moduleName = JSON.parse(data.moduleText).id;
   const probe = await client.moduleQuery(moduleName, 'query { _search(text: "zz", limit: 1) { freshness { backend asOf at consistency } } }');
   const freshness = probe.data?._search?.freshness ?? [];
+  let built;
+  const documents = () => built ??= new EvidenceDocuments(JSON.parse(data.graphText).records, manuscript);
   const ok = (result) => ({ status: 200, body: JSON.stringify({ data_identity, result: result ?? null }) });
   const arras = async (call) => {
     try {
@@ -53855,6 +54078,31 @@ async function answersOf(data, mostBytes = MOST_ANSWER_BYTES) {
     }
     if (route === "manuscript")
       return ok(manuscript);
+    if (route === "documents") {
+      const { text, offset, limit, ...more } = body;
+      if (Object.keys(more).length > 0 || !(text === undefined || typeof text === "string" && text.length <= LONGEST_NAME) || !wholeFrom(offset, 0, Number.MAX_SAFE_INTEGER) || !wholeFrom(limit, 1, MOST_DOCUMENT_ROWS))
+        return BAD;
+      return ok(documents().page({ text: text ?? "", offset, limit }));
+    }
+    if (route === "document") {
+      const keys = Object.keys(body);
+      const name = body.id ?? body.passage;
+      if (keys.length !== 1 || keys[0] !== "id" && keys[0] !== "passage" || typeof name !== "string" || name.length > LONGEST_NAME)
+        return BAD;
+      const id = keys[0] === "id" ? name : documents().sourceOf(name);
+      return ok((id === undefined ? undefined : documents().document(id)) ?? null);
+    }
+    if (route === "document-text") {
+      const { source, text, ...more } = body;
+      if (Object.keys(more).length > 0 || typeof source !== "string" || typeof text !== "string" || source.length > LONGEST_NAME || text.length > LONGEST_NAME)
+        return BAD;
+      const document = documents().document(source);
+      if (!document || !document.files.some((f) => f.id === text) || !data.texts)
+        return ok(null);
+      const viewOf = (passage) => Object.hasOwn(views, passage) ? views[passage] : undefined;
+      const made = data.texts.text(text, document.passages, viewOf);
+      return made === undefined ? refusal(503, "index_stale", "The project's files changed. Stemma is reading them again.") : ok(made);
+    }
     if (route === "maps")
       return ok(data.maps);
     if (route === "sentences" || route === "trace") {
@@ -53983,7 +54231,10 @@ var SNAPSHOT_CALLS = {
   "/api/original-page": "original-page",
   "/api/maps": "maps",
   "/api/sentences": "sentences",
-  "/api/trace": "trace"
+  "/api/trace": "trace",
+  "/api/documents": "documents",
+  "/api/document": "document",
+  "/api/document-text": "document-text"
 };
 var CALLS = new Set(["/api/session", "/api/status", "/original", "/api/original-highlight", "/api/pages", "/api/pages-pdf", "/pdfjs-data", ...Object.keys(SNAPSHOT_CALLS)]);
 var INTERNAL = refusal(500, "internal_error", "The server failed, which is a Stemma defect.");
@@ -54373,7 +54624,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.24",
+  version: "0.0.25",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
@@ -54422,6 +54673,23 @@ function openCorpus(root) {
 }
 
 // packages/cli/src/snapshot-reading.ts
+function snapshotTexts(read, identity) {
+  let held;
+  let current;
+  return {
+    text(id, passages, viewOf) {
+      if (current === undefined) {
+        const corpus = read();
+        current = dataIdentity(corpus).data_identity === identity;
+        if (current)
+          held = { corpus, texts: new SourceTexts(corpus) };
+      }
+      if (!current || !held)
+        return;
+      return documentFileText(held.corpus, id, passages, viewOf, undefined, held.texts) ?? null;
+    }
+  };
+}
 function snapshotReading(read, identity) {
   let held;
   let sentences;
@@ -54495,6 +54763,7 @@ serveSnapshot({
     })();
     const answer = await answersOf({
       ...data,
+      texts: snapshotTexts(() => readable(root), data.data_identity),
       ...data.manuscript.chapters === undefined ? {} : { reading: snapshotReading(() => readable(root), data.data_identity) }
     });
     Bun.gc(true);
