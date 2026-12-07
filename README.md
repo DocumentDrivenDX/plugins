@@ -16,20 +16,24 @@ claude plugin install innsigle@documentdrivendx
 
 Plugins that include a root `plugin.json` (`stemma`, `innsigle`) work natively in Antigravity (App, IDE, and `agy` CLI).
 
-Clone this repository once and point `~/.gemini/config/plugins.json` (or `.agents/plugins.json` in a workspace) at its `plugins/` directory:
+**In the Antigravity desktop app or IDE (no terminal needed):** paste this prompt into a chat:
+
+> Clone `https://github.com/DocumentDrivenDX/plugins` into `~/.gemini/config/ddx-plugins` and register its `plugins/` folder in `~/.gemini/config/plugins.json`.
+
+**Or configure manually:** clone this repository once and point `~/.gemini/config/plugins.json` (or `.agents/plugins.json` in a workspace) at its `plugins/` directory:
 
 ```json
 {
   "entries": [
     {
-      "path": "~/path/to/DocumentDrivenDX-plugins/plugins",
+      "path": "~/.gemini/config/ddx-plugins/plugins",
       "include_only": ["stemma", "innsigle"]
     }
   ]
 }
 ```
 
-Run `git pull` to update. Or install individual plugins from a local clone with the CLI:
+Run `git -C ~/.gemini/config/ddx-plugins pull` to update. Or install individual plugins with the `agy` CLI:
 
 ```sh
 agy plugin install ./plugins/stemma
