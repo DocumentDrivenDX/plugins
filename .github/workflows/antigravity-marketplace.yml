@@ -1,0 +1,121 @@
+name: Antigravity marketplace
+
+# Validates plugin manifests and workspace discovery config on every PR and push,
+# packages each Antigravity-enabled plugin under plugins/ into a reproducible
+# .zip bundle with a matching marketplace.json (source.url + source.sha256), and
+# publishes them to the rolling `antigravity-latest` GitHub Release on `main`.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: antigravity-marketplace-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      plugin_count: ${{ steps.build.outputs.plugin_count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate workspace discovery and marketplace manifests
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          agents_cfg = json.loads(Path(".agents/plugins.json").read_text())
+          entries = agents_cfg.get("entries", [])
+          assert any(e.get("path") == "plugins" for e in entries), ".agents/plugins.json must list path 'plugins'"
+
+          claude_mp = json.loads(Path(".claude-plugin/marketplace.json").read_text())
+          assert claude_mp.get("plugins"), ".claude-plugin/marketplace.json must list plugins"
+          for entry in claude_mp["plugins"]:
+              src = Path(entry["source"])
+              assert src.is_dir(), f"missing plugin dir: {src}"
+              assert (src / ".claude-plugin/plugin.json").is_file(), f"missing .claude-plugin/plugin.json in {src}"
+          print(f"OK: validated {len(claude_mp['plugins'])} listed plugin(s)")
+          PY
+
+      - name: Build Antigravity zip bundles and marketplace.json
+        id: build
+        run: |
+          python3 scripts/build-antigravity-marketplace.py --out dist/antigravity
+          count=$(python3 -c 'import json; print(len(json.load(open("dist/antigravity/marketplace.json"))["plugins"]))')
+          echo "plugin_count=$count" >> "$GITHUB_OUTPUT"
+          ls -la dist/antigravity
+          cat dist/antigravity/marketplace.json
+
+      - name: Verify zip checksums and layout
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, zipfile
+          from pathlib import Path
+
+          out = Path("dist/antigravity")
+          mp = json.loads((out / "marketplace.json").read_text())
+          for plugin in mp["plugins"]:
+              src = plugin["source"]
+              assert src["url"].startswith("https://"), f"non-https url: {src['url']}"
+              zip_name = src["url"].rsplit("/", 1)[-1]
+              zip_path = out / zip_name
+              assert zip_path.is_file(), f"missing zip: {zip_path}"
+              digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+              assert digest == src["sha256"], f"sha256 mismatch for {zip_name}"
+              with zipfile.ZipFile(zip_path) as zf:
+                  names = set(zf.namelist())
+                  assert ".antigravity-plugin/plugin.json" in names or "plugin.json" in names, \
+                      f"{zip_name} missing Antigravity manifest"
+                  assert any(n.endswith("/SKILL.md") for n in names), \
+                      f"{zip_name} contains no SKILL.md"
+          print(f"OK: verified {len(mp['plugins'])} zip bundle(s)")
+          PY
+
+      - name: Upload built Antigravity marketplace artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-marketplace
+          path: dist/antigravity/
+          retention-days: 7
+
+  publish:
+    needs: build-and-validate
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: antigravity-marketplace
+          path: dist/antigravity
+
+      - name: Publish rolling antigravity-latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: antigravity-latest
+          PLUGIN_COUNT: ${{ needs.build-and-validate.outputs.plugin_count }}
+        run: |
+          if [ "$PLUGIN_COUNT" = "0" ]; then
+            echo "No Antigravity-enabled plugins built yet; skipping release publish."
+            exit 0
+          fi
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --target main \
+              --title "Google Antigravity plugin bundles (latest)" \
+              --notes "Rolling release of zipped Google Antigravity plugin bundles and marketplace.json built from main."
+          else
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --target main
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/antigravity/*
