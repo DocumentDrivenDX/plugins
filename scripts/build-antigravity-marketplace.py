@@ -96,6 +96,16 @@ def validate_manifest(plugin_dir: Path, manifest_path: Path) -> dict:
                 f"{manifest_path}: suggestedPrompts must be at most 3 non-empty strings"
             )
 
+    logo = data.get("logo")
+    if logo is not None:
+        if not isinstance(logo, str) or not logo.strip() or logo.startswith("/") or "://" in logo:
+            raise ValueError(f"{manifest_path}: logo {logo!r} must be a relative path inside the plugin")
+        if Path(logo).suffix.lower() not in {".svg", ".png", ".jpg", ".jpeg", ".webp"}:
+            raise ValueError(f"{manifest_path}: unsupported logo format {logo!r}")
+        logo_path = (plugin_dir / logo).resolve()
+        if not logo_path.is_file() or plugin_dir.resolve() not in logo_path.parents:
+            raise ValueError(f"{manifest_path}: logo file not found inside plugin: {logo!r}")
+
     claude_manifest_path = plugin_dir / ".claude-plugin/plugin.json"
     if claude_manifest_path.is_file():
         claude = json.loads(claude_manifest_path.read_text(encoding="utf-8"))
@@ -111,6 +121,15 @@ def validate_manifest(plugin_dir: Path, manifest_path: Path) -> dict:
         mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
         if not isinstance(mcp, dict) or not isinstance(mcp.get("mcpServers"), dict):
             raise ValueError(f"{mcp_path}: must contain an object 'mcpServers'")
+
+    logo = data.get("logo")
+    if logo is not None:
+        if not isinstance(logo, str) or logo.startswith(("/", "http://", "https://")) or ".." in Path(logo).parts:
+            raise ValueError(f"{manifest_path}: logo {logo!r} must be a relative path inside the plugin")
+        if Path(logo).suffix.lower() not in {".svg", ".png", ".jpg", ".jpeg", ".webp"}:
+            raise ValueError(f"{manifest_path}: unsupported logo extension for {logo!r}")
+        if not (plugin_dir / logo).is_file():
+            raise ValueError(f"{manifest_path}: logo file not found at {plugin_dir / logo}")
 
     return data
 
