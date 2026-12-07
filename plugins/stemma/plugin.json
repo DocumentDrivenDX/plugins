@@ -1,0 +1,12 @@
+{
+  "name": "stemma",
+  "version": "0.0.27",
+  "description": "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
+  "author": {
+    "name": "DocumentDrivenDX",
+    "url": "https://github.com/DocumentDrivenDX"
+  },
+  "homepage": "https://github.com/DocumentDrivenDX/stemma",
+  "repository": "https://github.com/DocumentDrivenDX/stemma",
+  "displayName": "Stemma"
+}

@@ -18932,6 +18932,60 @@ var require_citeproc_commonjs = __commonJS(function(exports, module) {
   module.exports = CSL;
 });
 
+// packages/records/src/documents.ts
+function segmentsOf(value) {
+  if (value === "" || value.includes("\\") || value.includes("\x00") || value.startsWith("/") || /^[A-Za-z]:/.test(value))
+    return;
+  const parts = value.split("/");
+  let up = 0;
+  while (parts[up] === "..")
+    up++;
+  const rest = parts.slice(up);
+  if (rest.length === 0 || rest.some((p) => p === "" || p === "." || p === ".."))
+    return;
+  return parts;
+}
+var GLOB = /[*?[\]{}]/;
+var isDocumentPath = (value) => segmentsOf(value) !== undefined && !GLOB.test(value);
+function isDocumentPattern(value) {
+  const parts = segmentsOf(value);
+  return parts !== undefined && !/[[\]{}]/.test(value) && parts.every((p) => p === "**" || !p.includes("**"));
+}
+function patternBase(pattern) {
+  const parts = pattern.split("/");
+  const base = [];
+  for (const part of parts.slice(0, -1)) {
+    if (GLOB.test(part))
+      break;
+    base.push(part);
+  }
+  return base;
+}
+var escape = (text) => text.replace(/[.+^$()|\\/]/g, "\\$&");
+function segmentSource(segment) {
+  const lead = segment.startsWith(".") ? "" : "(?!\\.)";
+  return lead + segment.split("").map((c) => c === "*" ? "[^/]*" : c === "?" ? "[^/]" : escape(c)).join("");
+}
+var compiled = new Map;
+function patternMatches(pattern, path) {
+  let regex = compiled.get(pattern);
+  if (!regex) {
+    const parts = pattern.split("/");
+    let source = "";
+    parts.forEach((part, i) => {
+      const last = i === parts.length - 1;
+      if (part === "**")
+        source += last ? "(?:(?!\\.)[^/]+(?:/(?!\\.)[^/]+)*)?" : "(?:(?!\\.)[^/]+/)*";
+      else
+        source += segmentSource(part) + (last ? "" : "/");
+    });
+    regex = new RegExp(`^${source}$`);
+    compiled.set(pattern, regex);
+  }
+  return regex.test(path);
+}
+var documentPatterns = (settings) => settings !== null && typeof settings === "object" && Array.isArray(settings.documents) ? settings.documents.filter((p) => typeof p === "string" && isDocumentPattern(p)) : [];
+
 // packages/records/src/json.ts
 import { createHash } from "crypto";
 
@@ -19696,6 +19750,20 @@ function commitOf(host, path) {
     return at(3, ["src", "raw"].includes(path[2] ?? ""));
   return at(4, ["src", "raw"].includes(path[2] ?? "") && path[3] === "commit");
 }
+function releaseTagOf(host, path) {
+  const rest = path.at(-1) === "" ? path.slice(0, -1) : path;
+  const dash = rest.indexOf("-");
+  const step = host === "github.com" && rest.length === 5 && rest[2] === "releases" && rest[3] === "tag" ? rest[4] : dash >= 2 && rest.length === dash + 3 && rest[dash + 1] === "releases" ? rest[dash + 2] : undefined;
+  if (step === undefined || step === "")
+    return;
+  let tag;
+  try {
+    tag = decodeURIComponent(step);
+  } catch {
+    return;
+  }
+  return /^[^\s/\p{Cc}\p{Cf}]{1,100}$/u.test(tag) ? tag : undefined;
+}
 function versionInAddress(address) {
   const url = web(address);
   if (!url)
@@ -19716,6 +19784,9 @@ function versionInAddress(address) {
     const number = rfc.exec(url.pathname)?.[1];
     return number ? found(`RFC ${number}`, "rfc_address") : undefined;
   }
+  const tag = releaseTagOf(host, path);
+  if (tag)
+    return found(tag, "release_tag_address");
   const commit = commitOf(host, path);
   return commit ? found(commit, "commit_address") : undefined;
 }
@@ -20671,6 +20742,9 @@ var TYPES = {
     },
     table: {
       type: "string"
+    },
+    columns: {
+      type: "string"
     }
   },
   Passage: {
@@ -21369,6 +21443,9 @@ var TYPES = {
       ]
     },
     passage: {
+      type: "string"
+    },
+    document: {
       type: "string"
     }
   },
@@ -22558,6 +22635,14 @@ var TYPES = {
     },
     voice_profile: {
       type: "string"
+    },
+    reviewers: {
+      type: "string",
+      many: true
+    },
+    documents: {
+      type: "string",
+      many: true
     }
   },
   CandidateOrigin: {
@@ -23670,7 +23755,8 @@ var TYPES = {
         "rfc_address",
         "commit_address",
         "plan_path_address",
-        "gutenberg_header"
+        "gutenberg_header",
+        "release_tag_address"
       ]
     },
     repository_file: {
@@ -24033,6 +24119,35 @@ var TYPES = {
       type: "string"
     }
   },
+  PageDate: {
+    says: {
+      type: "string",
+      required: true,
+      values: [
+        "published",
+        "modified"
+      ]
+    },
+    date: {
+      type: "string",
+      required: true
+    },
+    written: {
+      type: "string",
+      required: true
+    },
+    from: {
+      type: "string",
+      required: true,
+      values: [
+        "meta_ms_date",
+        "meta_article_published_time",
+        "meta_article_modified_time",
+        "json_ld_date_published",
+        "json_ld_date_modified"
+      ]
+    }
+  },
   Upstream: {
     schema: {
       type: "string",
@@ -24116,8 +24231,15 @@ var TYPES = {
         "rfc_address",
         "commit_address",
         "plan_path_address",
-        "gutenberg_header"
+        "gutenberg_header",
+        "release_tag_address"
       ]
+    },
+    page_dates: {
+      type: {
+        value: "PageDate"
+      },
+      many: true
     },
     repository_file: {
       type: {
@@ -26017,6 +26139,9 @@ function checkRules(record, problems) {
       problems.push(invalid("sentence_digest_mismatch", "/sentence/sha256"));
     }
   }
+  if (record.kind === "citation" && typeof record.document === "string" && !isDocumentPath(record.document)) {
+    problems.push(invalid("bad_address", "/document"));
+  }
 }
 function validateRecord(record, path) {
   const problems = [];
@@ -26065,6 +26190,12 @@ function validateProject(settings) {
   const problems = [];
   const references = [];
   checkShape("Project", settings, "", "project", problems, references);
+  if (isObject(settings) && Array.isArray(settings.documents)) {
+    settings.documents.forEach((pattern, i) => {
+      if (typeof pattern === "string" && !isDocumentPattern(pattern))
+        problems.push(invalid("bad_address", `/documents/${i}`));
+    });
+  }
   return { problems, references };
 }
 function checkRuleHeadings(text) {
@@ -26389,6 +26520,14 @@ function loadSources(sources) {
   }));
   return { manifests, texts, partFiles, stray };
 }
+function readOnce(content, settings) {
+  let read;
+  return () => {
+    const patterns = documentPatterns(settings.data);
+    read ??= patterns.length === 0 || !content.documents ? { roots: patterns.map((pattern) => ({ pattern, paths: [] })), files: [] } : content.documents(patterns);
+    return read;
+  };
+}
 function loadCorpus(content) {
   const settings = loadFile(content.settings, "project");
   const found = loadSources(content.sources);
@@ -26418,7 +26557,7 @@ function loadCorpus(content) {
     checkReferences(file, byId, unreadableIds);
   checkAdmissions(records, byId);
   const texts = new Map(found.texts.flatMap((t) => idOf(t.manifest) ? [[idOf(t.manifest), t]] : []));
-  const corpus = { settings, records, partFiles: found.partFiles, texts, sources: content.sources, byId, manuscript: content.manuscript, research: content.research, binaries: content.binaries ?? (() => []), asset: content.asset ?? (() => ({ problem: "not_here" })) };
+  const corpus = { settings, records, partFiles: found.partFiles, texts, sources: content.sources, byId, manuscript: content.manuscript, research: content.research, binaries: content.binaries ?? (() => []), asset: content.asset ?? (() => ({ problem: "not_here" })), documents: readOnce(content, settings) };
   if (content.rules)
     corpus.rules = content.rules;
   if (content.report)
@@ -26484,7 +26623,7 @@ var NUMBER = "(?:\\d{1,3}|[A-Z])(?:\\.\\d{1,3})*";
 var SECTION_NUMBER = new RegExp(`^${NUMBER}$`);
 var QUOTED = "\u201C[^\u201C\u201D]+\u201D";
 var LIST = "\\d{1,5}(?:[-\u2013]\\d{1,5})?(?:, \\d{1,5}(?:[-\u2013]\\d{1,5})?)*";
-var PLACE = new RegExp(`(?:(${QUOTED}(?: > ${QUOTED})*)|(${NUMBER}))(?:, paras?\\. (${LIST}))?(?:$|; (?!$))`, "y");
+var PLACE = new RegExp(`(?:(?:#([^\\s,;\u201C\u201D]{1,200}) > )?(${QUOTED}(?: > ${QUOTED})*)|(${NUMBER}))(?:, paras?\\. (${LIST}))?(?:$|; (?!$))`, "y");
 function paragraphList(text) {
   const out = [];
   for (const piece of text.split(/\s*,\s*/)) {
@@ -26511,7 +26650,7 @@ function writeParagraphs(numbers, dash = "-") {
 }
 var paragraphWords = (numbers, dash) => `${numbers.length > 1 ? "paras." : "para."} ${writeParagraphs(numbers, dash)}`;
 var placeText = (place) => {
-  const name = place.number ?? (place.headings ?? []).map((h) => `\u201C${h}\u201D`).join(" > ");
+  const name = place.number ?? `${place.anchor !== undefined ? `#${place.anchor} > ` : ""}${(place.headings ?? []).map((h) => `\u201C${h}\u201D`).join(" > ")}`;
   return place.paragraphs && place.paragraphs.length > 0 ? `${name}, ${paragraphWords(place.paragraphs, "-")}` : name;
 };
 var writePlaces = (places) => places.map(placeText).join("; ");
@@ -26522,11 +26661,11 @@ function readPlaces(value) {
     const found = PLACE.exec(value);
     if (!found)
       return;
-    const paragraphs = found[3] === undefined ? undefined : paragraphList(found[3]);
-    if (found[3] !== undefined && !paragraphs)
+    const paragraphs = found[4] === undefined ? undefined : paragraphList(found[4]);
+    if (found[4] !== undefined && !paragraphs)
       return;
     out.push({
-      ...found[1] !== undefined ? { headings: found[1].slice(1, -1).split("\u201D > \u201C") } : { number: found[2] },
+      ...found[2] !== undefined ? { ...found[1] !== undefined ? { anchor: found[1] } : {}, headings: found[2].slice(1, -1).split("\u201D > \u201C") } : { number: found[3] },
       ...paragraphs ? { paragraphs } : {}
     });
   }
@@ -26561,6 +26700,8 @@ function printedPlaces(value) {
     const headings = place.headings.map((h) => `\u201C${h}\u201D`);
     const own = headings.pop();
     const names = [own, ...headings.reverse()].join(" under ");
+    if (place.anchor !== undefined)
+      return `${names} (#${place.anchor})${paragraphs ? `, ${paragraphs}` : ""}`;
     return paragraphs ? `${names.slice(0, -1)},\u201D ${paragraphs}` : names;
   }).join("; ");
 }
@@ -27441,11 +27582,19 @@ var TEMPLATES = {
   "construct.credit:check_error": CHECK_FAILED,
   "claim.inactive:claim_retired": explain("A passage in the manuscript is marked as asserting a claim that has been retired. The mark now links the text to nothing.", "A retired claim is one that is no longer held. Text still marked with it may argue something you gave up, and nothing now records what that text rests on.", ["Reread the passage. If it still says something you hold, put the ID of a claim in effect in its mark (the evidence names a replacement where one is recorded). If not, revise or remove the words. If they assert no recorded claim, remove the claim mark and keep the text. Writing can carry on meanwhile."]),
   "claim.inactive:check_error": CHECK_FAILED,
+  "review.listed:not_listed": explain("A record names a person who is not on the project's list of reviewers in stemma.json.", "The project counts only the people on that list as human review. A name off it may be someone the list leaves out, a name spelled another way, or a name nobody on the project gave, so what the record says this person wrote, reviewed or decided is not what the project counts as a person's review. Nothing was refused, and the record and its review mark are unchanged.", ["Look at the record and at who the evidence names. If the person should count, a person on the project adds the name, written exactly as the record has it, to reviewers in stemma.json; an assistant never adds a name to it. If the name is a listed reviewer's written another way, or nobody on the project gave it, a person can review the record again under their listed name. A person may also explain or dismiss this finding. Writing can carry on meanwhile."]),
+  "review.listed:check_error": CHECK_FAILED,
   "cite.unlinked:no_claim": explain("A citation is linked to no recorded claim, so nothing says what it is cited for. It is listed for information.", "Without that link, nothing records which assertion this source is meant to bear on, so whether the source supports it cannot be followed or judged.", ['Nothing needs doing. To link it to a claim you hold: in a manuscript, enclose the words and the citation in a claim mark naming that claim, as in [the words [@key page="3"]]{.claim ids="clm-\u2026"}; without a manuscript, the citation record names it in `claims`. Many citations, such as pointers to further reading, are rightly linked to none.'], ["link_claim"]),
   "cite.unlinked:check_error": CHECK_FAILED,
   "takeover.removal:claim_uncited": explain("You removed a citation from this claim in a round, and the claim has no other citation.", "The claim now stands in your text with no source. Nothing shows that it is supported, and removing the citation did not make it so.", ["Cite a source for it inside its claim mark in the chapter file, reword the claim (`record edit`), or retire it. If it needs no citation, dismiss this finding and say why (`annotate`). Never add a source you have not read to clear this. Writing and builds can carry on meanwhile."], ["add_citation"]),
   "takeover.removal:manuscript_unreadable": explain("Whether a claim you removed a citation from is cited again could not be checked: a manuscript file was not read.", "The unreadable file may be where the claim stands, with or without a citation.", ["Repair the chapter file named in the record.valid finding, then run `check` again."]),
   "takeover.removal:check_error": CHECK_FAILED,
+  "document.sentence:sentence_stale": explain("A citation record says a sentence of a document outside the manuscript cites a passage, and the document no longer holds that sentence.", "The document's words have changed since the citation was recorded, so the record may no longer say what the document cites, and a reader cannot see which passage stands behind what it says now.", ["Find the sentence in the document named in the evidence. If its new words still rest on the same passage, record them again (`report record` with the sentence's `document`) and retire this record. If the sentence is gone, retire this record. Stemma never changes the document itself: edit it through the tool that governs it, if at all."]),
+  "document.sentence:quotation_not_cited": explain("A sentence of a document outside the manuscript quotes words that none of the passages its citations name holds.", QUOTE_WHY, ["Compare the quoted words in the evidence with the passages the sentence cites. If the words are right, capture the passage that holds them and record the sentence again with it. If the document misquotes, correct it through the tool that governs it, then record the sentence again; Stemma never changes the document."]),
+  "document.sentence:root_matches_nothing": explain("A pattern in `documents` in stemma.json matches no file, so nothing under it was read.", "Citations recorded for documents under this pattern cannot be compared with them, so they are unchecked.", ["Check the pattern against where the documents are: it is relative to the folder that holds stemma.json, as in ../docs/**/*.md. Correct it with a text editor, or remove it if the documents have moved away for good."]),
+  "document.sentence:document_not_in_roots": explain("A citation record names a document that no pattern in `documents` in stemma.json matches, so the document was not read.", "Stemma reads only the documents the project names, so this citation's sentence is unchecked.", ["If the document belongs to the project, add a pattern that matches it to `documents` in stemma.json. If the record names the wrong path, retire it and record the sentence again with the right `document`."]),
+  "document.sentence:document_unread": explain("A citation record names a document under a document root that is missing or cannot be read as UTF-8 text, so its sentence was not compared.", "Until the document can be read, nothing shows whether it still holds the recorded sentence.", ["Check that the document is where the record says, relative to the folder that holds stemma.json, and that it is a UTF-8 Markdown file. If it was renamed, record its sentences again under the new path and retire the old records."]),
+  "document.sentence:check_error": CHECK_FAILED,
   "draft.marked:no_key_and_locator": explain("A passage is marked as needing a source, and neither it nor its sentence has a citation with both a source key and a locator, such as a page.", "A reader cannot tell where this assertion comes from or where to look, and it may rest on nothing that anyone has read.", ["If you have a source for it, cite it in the passage or its sentence with a key and a locator, ideally from a captured passage so that both are copied. If you have none yet, leave the mark: it keeps the gap in view. If the assertion needs no source, remove the mark. Never add a source you have not read to clear this."], ["add_citation"]),
   "draft.marked:check_error": CHECK_FAILED,
   "quote.self:own_claim": explain("Words quoted and attributed to a source are the words, or part of the words, of a claim recorded as your own argument.", "A reader would take your argument to be what the source says, so that it appears to have support it may not have.", ["Look at the source's page. If the words are yours, remove the quotation marks and cite the source only for what it says. If they are the source's, the claim repeats them: reword the claim as your own argument, or record that it is not your own (`own`: false). The quote.present result says whether the source's text holds the words. Writing can carry on meanwhile."]),
@@ -29799,9 +29948,12 @@ function tablePart(block, from, to) {
   if (!touched.every((row) => row.whole))
     return {};
   const heads = touched.filter((row) => row.index < header).length;
+  const delimiter = (cells) => `|${" --- |".repeat(cells.length)}`;
   return {
-    table: touched.flatMap((row, i) => heads > 0 && i === heads - 1 ? [pipeRow(row.cells), `|${" --- |".repeat(row.cells.length)}`] : [pipeRow(row.cells)]).join(`
-`)
+    table: touched.flatMap((row, i) => heads > 0 && i === heads - 1 ? [pipeRow(row.cells), delimiter(row.cells)] : [pipeRow(row.cells)]).join(`
+`),
+    ...heads === 0 && header > 0 ? { columns: [...rows.slice(0, header).map(pipeRow), delimiter(rows[header - 1])].join(`
+`) } : {}
   };
 }
 function keepsLayout(manifest) {
@@ -29833,11 +29985,11 @@ function recordedLayout(passage) {
   for (const piece of passage.layout) {
     if (!isObject(piece) || piece.role !== "preformatted" && piece.role !== "table")
       return;
-    const { start, end, table } = piece;
+    const { start, end, table, columns } = piece;
     if (typeof start !== "number" || typeof end !== "number" || start < at || end <= start)
       return;
     at = end;
-    pieces.push({ role: piece.role, start, end, ...typeof table === "string" ? { table } : {} });
+    pieces.push({ role: piece.role, start, end, ...typeof table === "string" ? { table } : {}, ...typeof columns === "string" ? { columns } : {} });
   }
   return pieces;
 }
@@ -29858,6 +30010,16 @@ function quotationText(exact, pieces) {
 `);
 }
 var pieceRows = (table) => pipeCells(table);
+function asRecorded(now, recorded) {
+  const kept = Array.isArray(recorded) ? recorded : [];
+  return now.map((piece, i) => {
+    const was = kept[i];
+    if (piece.columns === undefined || isObject(was) && was.columns !== undefined)
+      return piece;
+    const { columns: _, ...rest } = piece;
+    return rest;
+  });
+}
 
 // packages/core/src/checks/records.ts
 function subjectOf(file) {
@@ -30104,6 +30266,8 @@ function sectionsNamed(view, place) {
     const above = sections[i].under.slice(sections[i].under.length - wanted.length);
     return above.length === wanted.length && above.every((u, n) => alike(sections[u].heading) === wanted[n]);
   });
+  if (place.anchor !== undefined)
+    return nearest.filter((i) => sections[wanted.length === 0 ? i : sections[i].under.at(-wanted.length)].anchor === place.anchor);
   return nearest.length > 0 ? nearest : matches;
 }
 var sectionedViews = (views) => views.filter((v) => !v.paged && sectionsOf(v).length > 0);
@@ -30115,7 +30279,7 @@ function judgeSections(views, other, locator) {
   let open = false;
   for (const place of places) {
     const matches = views.flatMap((view) => sectionsNamed(view, place).map((at) => sectionsOf(view)[at]));
-    const shown = place.number !== undefined ? `section ${place.number}` : `the heading ${(place.headings ?? []).map((h) => `\u201C${h}\u201D`).join(" > ")}`;
+    const shown = place.number !== undefined ? `section ${place.number}` : `the heading ${(place.headings ?? []).map((h) => `\u201C${h}\u201D`).join(" > ")}${place.anchor !== undefined ? ` at the anchor #${place.anchor}` : ""}`;
     if (matches.length === 0) {
       if (other || place.number !== undefined && !views.some(numbersHeadings))
         open = true;
@@ -30535,7 +30699,7 @@ function passageVerdict(texts, passage) {
       evidence: [meta3("problem", "the words recorded are not the words at the passage's address"), sourceText("source_passage", now.text)]
     };
   }
-  if (passage.layout !== undefined && canonical(passage.layout) !== canonical(layoutAt(now.view, passage))) {
+  if (passage.layout !== undefined && canonical(passage.layout) !== canonical(asRecorded(layoutAt(now.view, passage), passage.layout))) {
     return {
       outcome: "fail",
       reason: "passage_differs",
@@ -32261,6 +32425,210 @@ function constructCreditResults(corpus) {
   return out;
 }
 
+// packages/core/src/checks/documents.ts
+var CHECK3 = "document.sentence";
+var plainQuotes = (text) => text.replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[\u201C\u201D\u201E\u201F]/g, '"');
+function inlineText(line) {
+  return line.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\[\^[^\]]+\]/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\[([^\]]*)\]\[[^\]]*\]/g, "$1").replace(/<(https?:\/\/[^>\s]+)>/g, "$1").replace(/<\/?[A-Za-z][^>]*>/g, "").replace(/`+([^`]*)`+/g, "$1").replace(/\*+|~~/g, "").replace(/(^|[^\p{L}\p{N}])_+|_+(?=[^\p{L}\p{N}]|$)/gu, "$1").replace(/\\([\\`*_{}[\]()#+\-.!|"'<>~])/g, "$1");
+}
+function documentBlocks(source) {
+  const lines = source.replace(/\r\n?/g, `
+`).split(`
+`);
+  let start = 0;
+  if (lines[0] === "---") {
+    const end = lines.findIndex((l, i) => i > 0 && (l === "---" || l === "..."));
+    if (end > 0)
+      start = end + 1;
+  }
+  const blocks = [];
+  let current;
+  const close = () => {
+    if (current) {
+      const text = normalizeSentence(current.text);
+      if (text !== "")
+        blocks.push({ line: current.line, text });
+    }
+    current = undefined;
+  };
+  let fence;
+  let comment = false;
+  for (let i = start;i < lines.length; i++) {
+    let line = lines[i];
+    if (fence !== undefined) {
+      if (line.trim().startsWith(fence))
+        fence = undefined;
+      continue;
+    }
+    if (comment) {
+      const end = line.indexOf("-->");
+      if (end === -1)
+        continue;
+      comment = false;
+      line = line.slice(end + 3);
+    }
+    line = line.replace(/<!--.*?-->/g, "");
+    const open = line.indexOf("<!--");
+    if (open !== -1) {
+      comment = true;
+      line = line.slice(0, open);
+    }
+    const fenced = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fenced) {
+      close();
+      fence = fenced[1];
+      continue;
+    }
+    let body = line.replace(/^\s*(?:>\s?)+/, "");
+    if (body.trim() === "" || /^\s*\[[^\]]+\]:\s/.test(body)) {
+      close();
+      continue;
+    }
+    if (/^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(body)) {
+      close();
+      continue;
+    }
+    const row = /^\s*\|/.test(body);
+    const heading = /^\s{0,3}#{1,6}(?:\s|$)/.test(body);
+    const item = /^\s*(?:[-*+]|\d{1,9}[.)])\s+/.test(body);
+    if (/^\s{0,3}(?:[-*_]\s*){3,}$/.test(body)) {
+      close();
+      continue;
+    }
+    if (row || heading || item)
+      close();
+    if (row)
+      body = body.replace(/^\s*\|/, "").replace(/\|\s*$/, "").replace(/(?<!\\)\|/g, " ");
+    if (heading)
+      body = body.replace(/^\s{0,3}#{1,6}\s*/, "").replace(/\s+#+\s*$/, "");
+    if (item)
+      body = body.replace(/^\s*(?:[-*+]|\d{1,9}[.)])\s+(?:\[[ xX]\]\s+)?/, "");
+    const text = plainQuotes(inlineText(body));
+    if (current)
+      current.text += ` ${text}`;
+    else
+      current = { line: i + 1, text };
+    if (row || heading)
+      close();
+  }
+  close();
+  return blocks;
+}
+var documentCitations = (corpus) => active(corpus, "citation").filter((c) => typeof c.data.document === "string");
+var at3 = (name, value) => ({ name, class: "location", value });
+var meta5 = (name, value) => ({ name, class: "metadata", value });
+function quotedIn(sentence) {
+  const { pairs } = doubleQuotes(sentence);
+  const outer = pairs.filter((p) => !pairs.some((q) => q !== p && q.start <= p.start && q.end >= p.end));
+  return outer.map((p) => sentence.slice(p.start + 1, p.end - 1).trim()).filter((q) => q !== "");
+}
+var documentPlacements = (corpus) => once(corpus, "document placements", () => {
+  const out = new Map;
+  const citations = documentCitations(corpus);
+  if (citations.length === 0)
+    return out;
+  const { roots, files } = corpus.documents();
+  const bytesOf = new Map(files.map((f) => [f.path, f.bytes]));
+  const blocksOf = new Map;
+  const read = (path) => {
+    if (!blocksOf.has(path)) {
+      const bytes = bytesOf.get(path);
+      let blocks;
+      try {
+        blocks = bytes ? documentBlocks(decodeUtf8(bytes)) : undefined;
+      } catch {
+        blocks = undefined;
+      }
+      blocksOf.set(path, blocks);
+    }
+    return blocksOf.get(path);
+  };
+  for (const citation of citations) {
+    const data = citation.data;
+    const path = String(data.document);
+    const sentence = sentenceOf(citation);
+    let placed;
+    if (!roots.some((r) => patternMatches(r.pattern, path)))
+      placed = { state: "document_not_in_roots", path };
+    else {
+      const blocks = read(path);
+      const wanted = plainQuotes(sentence);
+      const block = blocks && sentence !== "" ? blocks.find((b) => b.text.includes(wanted)) : undefined;
+      placed = !blocks ? { state: "document_unread", path } : block ? { state: "found", path, line: block.line } : { state: "stale", path };
+    }
+    out.set(idOf(citation), placed);
+  }
+  return out;
+});
+var sentenceOf = (citation) => {
+  const { sentence } = citation.data;
+  return isObject(sentence) && typeof sentence.text === "string" ? sentence.text : "";
+};
+function documentResults(corpus) {
+  const out = corpus.documents().roots.filter((r) => r.paths.length === 0).map((r) => result({
+    check: CHECK3,
+    outcome: "unverifiable",
+    reason: "root_matches_nothing",
+    subject: "stemma.json",
+    locus: `documents#${r.pattern}`,
+    evidence: [at3("pattern", r.pattern), meta5("relative_to", "the folder that holds stemma.json")]
+  }));
+  const placements = documentPlacements(corpus);
+  const together = new Map;
+  for (const citation of documentCitations(corpus)) {
+    const id = idOf(citation);
+    const placed = placements.get(id);
+    const sentence = sentenceOf(citation);
+    const { sentence: bound } = citation.data;
+    const base = {
+      check: CHECK3,
+      subject: id,
+      locus: `${id}#document`,
+      item: itemOf(citation),
+      ...isObject(bound) && typeof bound.sha256 === "string" ? { sentence: { text: sentence, sha256: bound.sha256 } } : {}
+    };
+    const where = [at3("document", placed.path), at3("citation_file", citation.path)];
+    const shown = { name: "sentence", class: "manuscript", value: sentence };
+    if (placed.state === "stale") {
+      out.push(result({ ...base, outcome: "fail", reason: "sentence_stale", keyedFrom: [sentence], evidence: [...where, shown] }));
+      continue;
+    }
+    if (placed.state !== "found") {
+      out.push(result({ ...base, outcome: "unverifiable", reason: placed.state, evidence: where }));
+      continue;
+    }
+    out.push(result({ ...base, outcome: "pass", evidence: [at3("document_position", `${placed.path}, line ${placed.line}`), where[1], shown] }));
+    const key = JSON.stringify([placed.path, sentence]);
+    const group = together.get(key) ?? { path: placed.path, sentence, line: placed.line, citations: [] };
+    group.citations.push(citation);
+    together.set(key, group);
+  }
+  for (const { path, sentence, line, citations: group } of together.values()) {
+    const sorted = [...group].sort((a, b) => compareCodePoints(idOf(a), idOf(b)));
+    const first = sorted[0];
+    const quotations = sorted.flatMap((c) => typeof c.data.quotation === "string" ? [c.data.quotation] : []);
+    quotedIn(sentence).forEach((words, n) => {
+      const found = quotations.some((q) => findQuotation(fold(q, "stored"), words) !== undefined);
+      out.push(result({
+        check: CHECK3,
+        outcome: found ? "pass" : "fail",
+        ...found ? {} : { reason: "quotation_not_cited" },
+        subject: idOf(first),
+        locus: `${idOf(first)}#document#quotation#${n}`,
+        item: itemOf(first),
+        keyedFrom: [words],
+        evidence: [
+          at3("document_position", `${path}, line ${line}`),
+          { name: "cited_text", class: "manuscript", value: words },
+          meta5("citations", sorted.map((c) => idOf(c)).join(" ")),
+          ...quotations.length === 0 ? [meta5("problem", "none of the sentence's citations carries a quotation")] : []
+        ]
+      }));
+    });
+  }
+  return out;
+}
+
 // packages/core/src/checks/claims.ts
 var unread = (corpus) => once(corpus, "unread attestations and notes", () => {
   const files = corpus.records.filter((f) => f.state === "unreadable" || f.state === "version_unsupported");
@@ -33336,7 +33704,7 @@ function placed(chapter, marks, name) {
     return { mark, locus: `${chapter.id}#${name}#${digest}#${n}` };
   });
 }
-function sentenceOf(chapter, index) {
+function sentenceOf2(chapter, index) {
   const sentence = index === undefined ? undefined : chapter.sentences[index];
   return sentence && sentence.text !== "" ? { text: sentence.text, sha256: sentence.sha256 } : undefined;
 }
@@ -33344,7 +33712,7 @@ var markedAt = (chapter, mark) => [positionOf(chapter.path, mark), { name: "mark
 function inactiveClaimResults(corpus) {
   const live = new Set(active(corpus, "claim").map(idOf));
   return chaptersOf(corpus).flatMap((chapter) => placed(chapter, chapter.claims, "claim").flatMap(({ mark, locus }) => {
-    const sentence = sentenceOf(chapter, mark.sentence);
+    const sentence = sentenceOf2(chapter, mark.sentence);
     return [...new Set(mark.ids)].flatMap((id) => {
       const claim = corpus.byId.get(id);
       const retired = !live.has(id) && claim?.data?.kind === "claim" && isRetired(claim.data);
@@ -33396,7 +33764,7 @@ function unlinkedCitationResults(corpus) {
 }
 function markedPassageResults(corpus) {
   return chaptersOf(corpus).flatMap((chapter) => placed(chapter, chapter.needsSource, "needs-source").map(({ mark, locus }) => {
-    const sentence = sentenceOf(chapter, mark.sentence);
+    const sentence = sentenceOf2(chapter, mark.sentence);
     return result({
       check: "draft.marked",
       outcome: mark.sourced ? "pass" : "fail",
@@ -33411,7 +33779,7 @@ function markedPassageResults(corpus) {
 }
 
 // packages/core/src/checks/own-claims.ts
-var CHECK3 = "quote.self";
+var CHECK4 = "quote.self";
 var OWN_CLAIM_WORDS = 8;
 var wordsIn = (text) => text.split(" ").filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
 var isOwn = (claim) => claim.data.own === true || claim.data.own === undefined && claim.data.role === "thesis";
@@ -33481,7 +33849,7 @@ function ownClaimResults(corpus) {
       ])
     ];
     return [result({
-      check: CHECK3,
+      check: CHECK4,
       outcome,
       ...outcome === "pass" ? {} : { reason: "own_claim" },
       subject: use.subject,
@@ -33496,7 +33864,7 @@ function ownClaimResults(corpus) {
   if (uncompared === 0)
     return results;
   return [...results, result({
-    check: CHECK3,
+    check: CHECK4,
     outcome: "unverifiable",
     reason: "record_unreadable",
     subject: "project",
@@ -33506,6 +33874,54 @@ function ownClaimResults(corpus) {
       { name: "quotations_not_fully_compared", class: "metadata", value: String(uncompared) }
     ]
   })];
+}
+
+// packages/core/src/checks/reviewers.ts
+function listedReviewers(corpus) {
+  const list = corpus.settings.data?.reviewers;
+  return Array.isArray(list) ? new Set(list.filter((name) => typeof name === "string")) : undefined;
+}
+function personActors(value, type, path = "") {
+  const fields = TYPES[type];
+  if (!fields || !isObject(value))
+    return [];
+  if (type === "Actor")
+    return value.kind === "person" && typeof value.name === "string" ? [{ field: path, name: value.name }] : [];
+  return Object.entries(fields).flatMap(([name, spec]) => {
+    if (typeof spec.type === "string" || value[name] === undefined)
+      return [];
+    const inner = spec.type.value;
+    const at = path === "" ? name : `${path}.${name}`;
+    return Array.isArray(value[name]) ? value[name].flatMap((v, i) => personActors(v, inner, `${at}[${i}]`)) : personActors(value[name], inner, at);
+  });
+}
+function reviewerResults(corpus) {
+  const listed = listedReviewers(corpus);
+  if (!listed)
+    return [];
+  return corpus.records.filter((f) => f.state === "ok" && f.data !== undefined && !isRetired(f.data)).flatMap((file) => {
+    const type = KIND_TYPES[String(file.data.kind)];
+    if (!type)
+      return [];
+    const byName = new Map;
+    for (const { field, name } of personActors(file.data, type))
+      byName.set(name, [...byName.get(name) ?? [], field]);
+    return [...byName].sort(([a], [b]) => compareCodePoints(a, b)).map(([name, fields]) => {
+      const off = !listed.has(name);
+      return result({
+        check: "review.listed",
+        outcome: off ? "fail" : "pass",
+        ...off ? { reason: "not_listed" } : {},
+        subject: file.path,
+        locus: `person:${name}`,
+        evidence: [
+          { name: "record", class: "location", value: idOf(file) ?? file.path },
+          { name: "person", class: "metadata", value: name },
+          { name: "fields", class: "location", value: fields.join(", ") }
+        ]
+      });
+    });
+  });
 }
 
 // packages/core/src/checks/removal.ts
@@ -33706,7 +34122,7 @@ function lineColumns(text, offsets) {
 }
 
 // packages/core/src/checks/restricted.ts
-var CHECK4 = "restricted.leak";
+var CHECK5 = "restricted.leak";
 var locations2 = (corpus) => corpus.records.filter((f) => f.state === "ok" && f.data?.kind === "place_location");
 var needsStore = (corpus) => locations2(corpus).some((f) => maybeRestricted(f.data));
 function guardedEntries(corpus, store) {
@@ -33732,14 +34148,14 @@ function restrictedResults(corpus, store) {
     if (!hidesGeometry(file.data))
       continue;
     holding.add(file.path);
-    out.push(result({ check: CHECK4, outcome: "fail", reason: "record_holds_value", subject: file.path, locus: `${file.path}#geometry`, evidence: at(file.path) }));
+    out.push(result({ check: CHECK5, outcome: "fail", reason: "record_holds_value", subject: file.path, locus: `${file.path}#geometry`, evidence: at(file.path) }));
   }
   if (needed && !store.present) {
-    out.push(result({ check: CHECK4, outcome: "unverifiable", reason: "store_absent", subject: "project", locus: "store" }));
+    out.push(result({ check: CHECK5, outcome: "unverifiable", reason: "store_absent", subject: "project", locus: "store" }));
   }
   if (store.unreadable.length > 0) {
     out.push(result({
-      check: CHECK4,
+      check: CHECK5,
       outcome: "unverifiable",
       reason: "store_unreadable",
       subject: "project",
@@ -33757,7 +34173,7 @@ function restrictedResults(corpus, store) {
       for (const file of files) {
         const text = decoded(file);
         if (text === undefined) {
-          out.push(result({ check: CHECK4, outcome: "unverifiable", reason: "file_unreadable", subject: file.path, locus: file.path, evidence: at(file.path) }));
+          out.push(result({ check: CHECK5, outcome: "unverifiable", reason: "file_unreadable", subject: file.path, locus: file.path, evidence: at(file.path) }));
         } else if (!holding.has(file.path)) {
           found.push(...lineColumns(text, matcher.find(text)).map((p) => ({ file: file.path, ...p })));
         }
@@ -33766,7 +34182,7 @@ function restrictedResults(corpus, store) {
         continue;
       if (grouped) {
         out.push(result({
-          check: CHECK4,
+          check: CHECK5,
           outcome: "fail",
           reason: "value_found",
           subject,
@@ -33775,7 +34191,7 @@ function restrictedResults(corpus, store) {
         }));
       } else {
         out.push(...found.map((p, ordinal) => result({
-          check: CHECK4,
+          check: CHECK5,
           outcome: "fail",
           reason: "value_found",
           subject,
@@ -33788,7 +34204,7 @@ function restrictedResults(corpus, store) {
   if (out.length > 0)
     return out;
   return [result({
-    check: CHECK4,
+    check: CHECK5,
     outcome: "pass",
     subject: "project",
     locus: "project",
@@ -33826,12 +34242,12 @@ var AFTER_LIST_NUMBER = new RegExp(`^(?:\\s*$|[.,;:!?)\\]"\u201D'\u2019_]|\\s*[(
   "respectively|inclusive|onwards?"
 ].join("|")})(?![\\p{L}\\p{N}-]))`, "iu");
 var QUANTITY_AFTER = /^(?:\s?\u00D7|-?\s?(?:times|fold|x|ms|\u00B5s|\u03BCs|ns|s|secs?|seconds?|milliseconds?|minutes?|hours?|days?|weeks?|months?|years?|bytes?|[KMGT]i?B|[kMG]Hz|(?:percentage )?points?)(?![\p{L}\p{N}]))/iu;
-var escape = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+var escape2 = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 function namedBySource(text, found, sources) {
   const named = /(?<![\p{L}\p{N}])(\p{Lu}[\p{L}\p{N}+_-]*)\s+$/u.exec(text.slice(0, found.start))?.[1];
   if (named === undefined || QUANTITY_AFTER.test(text.slice(found.end)))
     return false;
-  const inName = new RegExp(`(?<![\\p{L}\\p{N}])${escape(named)}\\s+${escape(found.figure)}(?![\\p{L}\\p{N}]|[,]\\d)`, "u");
+  const inName = new RegExp(`(?<![\\p{L}\\p{N}])${escape2(named)}\\s+${escape2(found.figure)}(?![\\p{L}\\p{N}]|[,]\\d)`, "u");
   return sources.some((source) => [...source.names, ...source.versions].some((name) => inName.test(name)));
 }
 var dotted = (figure) => /^\d+(?:\.\d+){2,}$/.test(figure) && !/^\d{1,3}(?:\.\d{3}){2,}$/.test(figure);
@@ -33976,8 +34392,8 @@ function numberResults(corpus, texts = new SourceTexts(corpus)) {
 }
 
 // packages/core/src/checks/structure.ts
-var at3 = (name, value) => ({ name, class: "location", value });
-var meta5 = (name, value) => ({ name, class: "metadata", value });
+var at4 = (name, value) => ({ name, class: "location", value });
+var meta6 = (name, value) => ({ name, class: "metadata", value });
 var activeTexts = (corpus) => [...corpus.texts].filter(([, t]) => !isRetired(t.manifest.data));
 var common = (check, text) => ({
   check,
@@ -33988,7 +34404,7 @@ var common = (check, text) => ({
 function pageResults(corpus) {
   const check = "source.pages";
   return activeTexts(corpus).flatMap(([id, text]) => {
-    const parts = meta5("parts", `${text.parts.length} ${text.manifest.data.paged === true ? "page files" : "section files"} present`);
+    const parts = meta6("parts", `${text.parts.length} ${text.manifest.data.paged === true ? "page files" : "section files"} present`);
     if (text.notHeld) {
       const passages = new Set(activeWhere(corpus, "passage", "text", id).map(idOf));
       const citations = active(corpus, "citation").filter((c) => passages.has(String(c.data.passage))).length;
@@ -33998,10 +34414,10 @@ function pageResults(corpus) {
         reason: "not_held",
         locus: id,
         evidence: [
-          at3("source_text", text.manifest.path),
-          meta5("parts", `none of the ${text.damage.length} listed ${text.manifest.data.paged === true ? "page files" : "section files"} is here`),
-          meta5("rests_on_it", `${passages.size} passage(s) and ${citations} citation record(s) taken from this text cannot be checked`),
-          meta5("fetch_again", `ingest --fetch --actor <kind>:<name>, or ingest --originals <dir> when you have the original`)
+          at4("source_text", text.manifest.path),
+          meta6("parts", `none of the ${text.damage.length} listed ${text.manifest.data.paged === true ? "page files" : "section files"} is here`),
+          meta6("rests_on_it", `${passages.size} passage(s) and ${citations} citation record(s) taken from this text cannot be checked`),
+          meta6("fetch_again", `ingest --fetch --actor <kind>:<name>, or ingest --originals <dir> when you have the original`)
         ]
       })];
     }
@@ -34011,13 +34427,13 @@ function pageResults(corpus) {
         outcome: "fail",
         reason: d.code,
         locus: `${id}#${d.code}#${d.path}#${d.detail ?? ""}`,
-        evidence: [at3("file", d.path), ...d.detail ? [meta5("detail", d.detail)] : []]
+        evidence: [at4("file", d.path), ...d.detail ? [meta6("detail", d.detail)] : []]
       }));
     }
     if (!text.usable) {
-      return [result({ ...common(check, text), outcome: "unverifiable", reason: "part_invalid", locus: id, evidence: [at3("source_text", text.manifest.path)] })];
+      return [result({ ...common(check, text), outcome: "unverifiable", reason: "part_invalid", locus: id, evidence: [at4("source_text", text.manifest.path)] })];
     }
-    return [result({ ...common(check, text), outcome: "pass", locus: id, evidence: [at3("source_text", text.manifest.path), parts] })];
+    return [result({ ...common(check, text), outcome: "pass", locus: id, evidence: [at4("source_text", text.manifest.path), parts] })];
   });
 }
 var bare2 = (value) => value.trim().replace(/^[[(\u2014\u2013\s.-]+|[\])\u2014\u2013\s.-]+$/g, "");
@@ -34065,7 +34481,7 @@ function labelResults(corpus) {
         continue;
       for (const folio of part.blocks.filter((b) => b.role === "folio")) {
         if (bare2(blockText(folio)) !== label) {
-          found.push({ reason: "folio_differs", locus: `${part.index}#folio`, evidence: [at3("file", part.path), meta5("label", label), { name: "folio", class: "source_text", value: blockText(folio) }] });
+          found.push({ reason: "folio_differs", locus: `${part.index}#folio`, evidence: [at4("file", part.path), meta6("label", label), { name: "folio", class: "source_text", value: blockText(folio) }] });
         }
       }
       const number = numberOf(label);
@@ -34081,18 +34497,18 @@ function labelResults(corpus) {
       if (sign) {
         const seen = `printed page ${before.label} is followed by ${label} on the next page of the original, with nothing shown missing`;
         observed.push({ locus: `${part.index}#numbering`, evidence: [
-          at3("file", part.path),
-          meta5("labels", `page index ${before.index} is labelled ${before.label}; page index ${part.index} is labelled ${label}`),
-          meta5("observation", `${seen}: every page of the original is held, the numbers run on after the jump, and ${sign}`),
-          meta5("coverage", `observed in an original: ${seen}`)
+          at4("file", part.path),
+          meta6("labels", `page index ${before.index} is labelled ${before.label}; page index ${part.index} is labelled ${label}`),
+          meta6("observation", `${seen}: every page of the original is held, the numbers run on after the jump, and ${sign}`),
+          meta6("coverage", `observed in an original: ${seen}`)
         ] });
       } else if (reason) {
-        found.push({ reason, locus: `${part.index}#${reason}`, evidence: [at3("file", part.path), meta5("labels", `page index ${before.index} is labelled ${before.label}; page index ${part.index} is labelled ${label}`)] });
+        found.push({ reason, locus: `${part.index}#${reason}`, evidence: [at4("file", part.path), meta6("labels", `page index ${before.index} is labelled ${before.label}; page index ${part.index} is labelled ${label}`)] });
       }
     }
     if (found.length === 0) {
       const labelled = text.parts.filter((p) => p.front.label !== undefined).length;
-      return [result({ ...common(check, text), outcome: "pass", locus: id, evidence: [at3("source_text", text.manifest.path), meta5("labelled", `${labelled} of ${text.parts.length} pages have a printed label`), ...observed.flatMap((o) => o.evidence)] })];
+      return [result({ ...common(check, text), outcome: "pass", locus: id, evidence: [at4("source_text", text.manifest.path), meta6("labelled", `${labelled} of ${text.parts.length} pages have a printed label`), ...observed.flatMap((o) => o.evidence)] })];
     }
     return [
       ...observed.map((o) => result({ ...common(check, text), outcome: "pass", locus: `${id}#${o.locus}`, evidence: o.evidence })),
@@ -34131,21 +34547,21 @@ function footnoteResults(corpus) {
     ]);
     if (found.length === 0) {
       const count = groups.reduce((n, g) => n + g.notes.length, 0);
-      return [result({ ...common(check, text), outcome: "pass", locus: id, evidence: [at3("source_text", text.manifest.path), meta5("notes", `${count} note(s), each paired or marked as continued`)] })];
+      return [result({ ...common(check, text), outcome: "pass", locus: id, evidence: [at4("source_text", text.manifest.path), meta6("notes", `${count} note(s), each paired or marked as continued`)] })];
     }
     return found.map((f, i) => result({
       ...common(check, text),
       outcome: "fail",
       reason: f.reason,
       locus: `${id}#${f.name}#${f.reason}#${f.label}#${i}`,
-      evidence: [at3("file", f.path), meta5("where", f.name), meta5("note_label", f.label || "(none)")]
+      evidence: [at4("file", f.path), meta6("where", f.name), meta6("note_label", f.label || "(none)")]
     }));
   });
 }
 
 // packages/core/src/checks/original.ts
-var at4 = (name, value) => ({ name, class: "location", value });
-var meta6 = (name, value) => ({ name, class: "metadata", value });
+var at5 = (name, value) => ({ name, class: "location", value });
+var meta7 = (name, value) => ({ name, class: "metadata", value });
 function originalResults(corpus, tools) {
   const check = "source.original";
   return activeTexts(corpus).flatMap(([id, text]) => {
@@ -34161,11 +34577,11 @@ function originalResults(corpus, tools) {
       source: String(data.source),
       item: itemOf(text.manifest)
     };
-    const evidence = [at4("source_text", text.manifest.path), ...files.map((f) => meta6("original_sha256", String(f.sha256)))];
+    const evidence = [at5("source_text", text.manifest.path), ...files.map((f) => meta7("original_sha256", String(f.sha256)))];
     if (upstreams.length > 0 && !upstreams.some((u) => files.some((f) => f.sha256 === u.data.sha256))) {
-      return [result({ ...shared, outcome: "fail", reason: "original_not_upstream", locus: `${id}#upstream`, evidence: [...evidence, ...upstreams.map((u) => at4("upstream_file", u.path))] })];
+      return [result({ ...shared, outcome: "fail", reason: "original_not_upstream", locus: `${id}#upstream`, evidence: [...evidence, ...upstreams.map((u) => at5("upstream_file", u.path))] })];
     }
-    const upstreamWords = upstreams.length > 0 ? [meta6("upstream", "the original's digest matches an upstream record")] : [];
+    const upstreamWords = upstreams.length > 0 ? [meta7("upstream", "the original's digest matches an upstream record")] : [];
     if (text.notHeld) {
       return [result({
         ...shared,
@@ -34173,15 +34589,15 @@ function originalResults(corpus, tools) {
         reason: "text_not_held",
         locus: id,
         coverage: true,
-        evidence: [...evidence, ...upstreamWords, meta6("coverage", "not compared with its original: its text is not here")]
+        evidence: [...evidence, ...upstreamWords, meta7("coverage", "not compared with its original: its text is not here")]
       })];
     }
     if (runs.length === 0) {
-      return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, meta6("fresh_conversion", "none recorded: this says nothing about the text against the original")] })];
+      return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, meta7("fresh_conversion", "none recorded: this says nothing about the text against the original")] })];
     }
     const run = runs.find((r) => currentRun(r.data, text, tools));
     if (!run) {
-      return [result({ ...shared, outcome: "unverifiable", reason: "comparison_stale", locus: id, evidence: [...evidence, at4("comparison_file", runs[0].path)] })];
+      return [result({ ...shared, outcome: "unverifiable", reason: "comparison_stale", locus: id, evidence: [...evidence, at5("comparison_file", runs[0].path)] })];
     }
     const pages = (Array.isArray(run.data.pages) ? run.data.pages : []).filter(isObject);
     const differing = pages.filter((p) => Number(p.differing_words) > 0);
@@ -34195,10 +34611,10 @@ function originalResults(corpus, tools) {
         outcome: "fail",
         reason: "conversion_differs",
         locus: `${id}#conversion`,
-        evidence: [...evidence, at4("comparison_file", run.path), meta6("differing", `${differing.length} of ${pages.length} parts differ, at index ${differing.slice(0, 20).map((p) => String(p.index)).join(", ")}`), ...shown]
+        evidence: [...evidence, at5("comparison_file", run.path), meta7("differing", `${differing.length} of ${pages.length} parts differ, at index ${differing.slice(0, 20).map((p) => String(p.index)).join(", ")}`), ...shown]
       })];
     }
-    return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, at4("comparison_file", run.path), meta6("fresh_conversion", `all ${pages.length} parts agree with a fresh conversion of the original`)] })];
+    return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, at5("comparison_file", run.path), meta7("fresh_conversion", `all ${pages.length} parts agree with a fresh conversion of the original`)] })];
   });
 }
 
@@ -34404,10 +34820,12 @@ var IMPLEMENTED_CHECKS = {
   "construct.credit": constructCreditResults,
   "claim.inactive": inactiveClaimResults,
   "cite.unlinked": unlinkedCitationResults,
+  "review.listed": reviewerResults,
   "draft.marked": markedPassageResults,
   "quote.self": ownClaimResults,
   "support.current": (c, x) => supportResults(c, x.texts),
   "takeover.removal": removalResults,
+  "document.sentence": documentResults,
   "restricted.leak": (c, x) => guardedRestricted(c, x.restricted ?? NO_STORE),
   "coordinate.stray": coordinateResults,
   "image.alt": altResults,
@@ -34801,8 +35219,8 @@ function chapterOf(data) {
   }
   return;
 }
-var at5 = (name, value) => ({ name, class: "location", value });
-var positionOf = (path, place) => at5("manuscript_position", `${path}, line ${place.line}, column ${place.column}`);
+var at6 = (name, value) => ({ name, class: "location", value });
+var positionOf = (path, place) => at6("manuscript_position", `${path}, line ${place.line}, column ${place.column}`);
 var sentenceIn = (data) => isObject(data.sentence) && typeof data.sentence.text === "string" && typeof data.sentence.sha256 === "string" ? { text: data.sentence.text, sha256: data.sentence.sha256 } : undefined;
 function fromRecords(corpus, out, skip = () => false) {
   const uses = [];
@@ -34817,7 +35235,7 @@ function fromRecords(corpus, out, skip = () => false) {
       locus: idOf(citation) ?? citation.path,
       matches,
       path: citation.path,
-      where: [at5("citation_file", citation.path)],
+      where: [at6("citation_file", citation.path)],
       record: citation,
       written: false,
       claims,
@@ -34959,10 +35377,12 @@ var cited = (corpus) => once(corpus, "cited", () => {
   const { chapters } = manuscriptOf(corpus);
   for (const chapter of chapters)
     fromChapter(corpus, chapter, (key) => byKey.get(key) ?? [], out);
-  if (unreadManuscript(corpus).length > 0) {
-    const named = new Set(chapters.flatMap((c) => c.citations.flatMap((x) => x.id === undefined ? [] : [x.id])));
-    const read = new Set(chapters.map((c) => c.id));
-    fromRecords(corpus, out, (citation) => named.has(idOf(citation)) || read.has(chapterOf(citation.data) ?? ""));
+  const unread = unreadManuscript(corpus).length > 0;
+  const named = new Set(chapters.flatMap((c) => c.citations.flatMap((x) => x.id === undefined ? [] : [x.id])));
+  const read = new Set(chapters.map((c) => c.id));
+  const elsewhere = (citation) => typeof citation.data.document === "string";
+  if (unread || active(corpus, "citation").some(elsewhere)) {
+    fromRecords(corpus, out, (citation) => !elsewhere(citation) && (!unread || named.has(idOf(citation)) || read.has(chapterOf(citation.data) ?? "")));
   }
   return out;
 });
@@ -35111,7 +35531,7 @@ function verdictWords(record) {
 }
 
 // packages/core/src/checks/support.ts
-var CHECK5 = "support.current";
+var CHECK6 = "support.current";
 var SUPPORT_PASS = "A current support record is present and resolved. It is a model's judgment, not verification.";
 var RETIRED_VERDICT = "retired_model_verdict";
 var PLACES = 5;
@@ -35159,7 +35579,7 @@ function pairResult(pair, where, unreadable) {
   const outcome = pair.status === "supported" ? "pass" : unverifiable ? "unverifiable" : "fail";
   const inputs = [text, quote ?? "", JSON.stringify(record?.anchor ?? [])];
   const found = result({
-    check: CHECK5,
+    check: CHECK6,
     outcome,
     ...outcome === "pass" ? {} : { reason: pair.status },
     subject: subjectOf(claim),
@@ -35177,7 +35597,7 @@ var UNCITED = "claims that no citation is linked to, so no claim-support judgmen
 function uncitedClaims(corpus) {
   const named = new Set(citedClaims(corpus).map((c) => c.id));
   return active(corpus, "claim").filter((claim) => !named.has(idOf(claim))).map((claim) => result({
-    check: CHECK5,
+    check: CHECK6,
     outcome: "unverifiable",
     reason: "not_cited",
     coverage: true,
@@ -35198,7 +35618,7 @@ function supportResults(corpus, texts = new SourceTexts(corpus)) {
       return pairs.map((pair) => pairResult(pair, places, unreadable));
     const hidden = hiddenLinks(corpus);
     return [result({
-      check: CHECK5,
+      check: CHECK6,
       outcome: hidden.length > 0 ? "unverifiable" : "fail",
       reason: hidden.length > 0 ? "record_unreadable" : "no_source_passage",
       subject: subjectOf(claim),
@@ -35226,6 +35646,8 @@ var LIMITS = {
   pdf_pieces: 7000000,
   pdf_piece_held_bytes: 160
 };
+// packages/core/src/passage-batch.ts
+var KEYS = new Set(["source", "words", "row", "table"]);
 // packages/core/src/corpus-search.ts
 var CORPUS_METHOD = "Each query was looked for as written, in the stored text of each source (the main text and the notes), ignoring the case of letters and also inside longer words. " + "Paraphrases, other spellings, other languages, pictures, and site furniture or running heads are not searched.";
 
@@ -35973,6 +36395,8 @@ var SHOWN_EVIDENCE = {
     "source_files_with_no_text"
   ])
 };
+// packages/core/src/status.ts
+var ACCEPTING = new Set(["agrees", "corrected"]);
 // packages/graph/src/inspect.ts
 function inspect(corpus, options) {
   const blockers = exportBlockers(corpus);
@@ -36580,17 +37004,26 @@ var LOCUS = /^(?:manuscript\/)?(chp-[0-9a-z]+)(?:\.md)?(?::(\d{1,9})|#([0-9a-f]{
 var TEXT_FIELD = { Claim: "text", Note: "body", Passage: "quoteExact" };
 var TRACED = ["claim", "attestation", "note", "passage", "source", "citation"];
 function sentencesOf(corpus, citation) {
-  if (!hasManuscript(corpus)) {
-    const all = cited(corpus).uses.map((use) => {
-      const data = use.record.data;
-      const id = idOf(use.record);
-      const sentence = isObject(data.sentence) ? data.sentence : {};
-      const key = use.key ?? String(use.matches[0]?.data?.citation_key ?? data.source ?? "?");
-      const names = use.key === undefined ? use.matches.map((s) => idOf(s)) : undefined;
-      return { locus: id, path: use.path, text: String(sentence.text ?? ""), claims: strings4(data.claims), citations: [citation(key, use.locator, id, id, names)] };
-    });
-    return { all, read: { state: "none", unread: [] } };
-  }
+  const placements = documentPlacements(corpus);
+  const ofRecord = (use) => {
+    const data = use.record.data;
+    const id = idOf(use.record);
+    const sentence = isObject(data.sentence) ? data.sentence : {};
+    const key = use.key ?? String(use.matches[0]?.data?.citation_key ?? data.source ?? "?");
+    const names = use.key === undefined ? use.matches.map((s) => idOf(s)) : undefined;
+    const placed = placements.get(id);
+    return {
+      locus: id,
+      path: placed?.path ?? use.path,
+      ...placed?.state === "found" ? { line: placed.line } : {},
+      text: String(sentence.text ?? ""),
+      claims: strings4(data.claims),
+      citations: [citation(key, use.locator, id, id, names)]
+    };
+  };
+  if (!hasManuscript(corpus))
+    return { all: cited(corpus).uses.map(ofRecord), read: { state: "none", unread: [] } };
+  const elsewhere = cited(corpus).uses.filter((use) => !use.written && placements.has(idOf(use.record))).map(ofRecord);
   const manuscript = manuscriptOf(corpus);
   const all = manuscript.chapters.flatMap((chapter) => {
     const loci = sentenceLoci(chapter);
@@ -36611,7 +37044,7 @@ function sentencesOf(corpus, citation) {
       };
     });
   });
-  return { all, read: { state: "read", unread: [...manuscript.problems.map((p) => p.path), ...manuscript.unread].sort() } };
+  return { all: [...all, ...elsewhere], read: { state: "read", unread: [...manuscript.problems.map((p) => p.path), ...manuscript.unread].sort() } };
 }
 function listedSentences(corpus) {
   return manuscriptOf(corpus).chapters.flatMap((chapter) => {
@@ -36777,11 +37210,15 @@ function trace(corpus, made, from) {
         gap({ from: id, status: "missing", why: sentences.read.state === "read" ? "no sentence of the manuscript is marked as stating this claim" : "no citation record names this claim" });
       }
     }
-    if (kind === "citation" && shown.has(from) && !listed.some((s) => s.citations.some(cites))) {
+    if (kind === "citation" && shown.has(from) && !listed.some((s) => s.citations.some(cites)) && !documentPlacements(corpus).has(from)) {
       gap({ from, status: "broken", why: "no chapter file names this citation record, so the sentence it holds is history and not what the manuscript says now" });
     }
   }
   for (const sentence of listed) {
+    const placed = documentPlacements(corpus).get(sentence.locus);
+    if (placed && placed.state !== "found") {
+      gap({ from: sentence.locus, to: placed.path, status: "broken", why: placed.state === "stale" ? "the document no longer holds this sentence, so the record is stale (`check`, document.sentence)" : "the document was not read, so whether it still holds this sentence is not known (`check`, document.sentence)" });
+    }
     for (const id of sentence.claims)
       follow(id, ["claim"], sentence.locus);
     for (const point of pointers.get(sentence.locus) ?? [])
@@ -37039,7 +37476,7 @@ function mapBlock(block, change) {
   if (block.kind !== "table")
     return { ...block, text: change(block.text) };
   const cells = (rows) => rows.map((row) => row.map(change));
-  return { kind: "table", head: cells(block.head), rows: cells(block.rows) };
+  return { kind: "table", head: cells(block.head), rows: cells(block.rows), ...block.context ? { context: block.context } : {} };
 }
 function quoteBlocks(segments, prose) {
   const blocks = [];
@@ -37077,7 +37514,8 @@ function quoteBlocks(segments, prose) {
       const own = points.slice(piece.start, piece.end).join("");
       if (piece.role === "table" && piece.table !== undefined) {
         const { rows, header } = pieceRows(piece.table);
-        blocks.push({ kind: "table", head: rows.slice(0, header), rows: rows.slice(header) });
+        const context = header === 0 && piece.columns !== undefined ? pieceRows(piece.columns).rows : [];
+        blocks.push({ kind: "table", head: rows.slice(0, header), rows: rows.slice(header), ...context.length > 0 ? { context } : {} });
       } else {
         if (piece.role === "table")
           lost.add(ROWS_NOT_KEPT);
@@ -37090,12 +37528,14 @@ function quoteBlocks(segments, prose) {
   });
   return { blocks, lost: [...lost] };
 }
+var topRows = (block) => block.head.length > 0 ? block.head : block.context ?? [];
 function markdownLimits(block) {
   if (block.kind !== "table")
     return [];
+  const top = topRows(block);
   return [
-    ...block.head.length === 0 ? ["report.md shows an empty heading row above the table, which Markdown requires and the source does not have"] : [],
-    ...block.head.length > 1 ? ["report.md marks only the first heading row as a heading; the others read as ordinary rows"] : []
+    ...top.length === 0 ? ["report.md shows an empty heading row above the table, which Markdown requires and the source does not have"] : [],
+    ...top.length > 1 ? ["report.md marks only the first heading row as a heading; the others read as ordinary rows"] : []
   ];
 }
 // packages/cite/src/captured.ts
@@ -44824,6 +45264,7 @@ var changesOf = (p) => [
   ...p.spec.passages.flatMap((s) => s.join_note ? [s.join_note] : []),
   ...p.provenance.flatMap((pr) => pr.labelBasis.map((b) => `locator: ${b}`)),
   ...p.blocks ? ["printed as a block, with the lines, indents, rows and cells of the passage", ...p.blocks.flatMap(markdownLimits)] : [],
+  ...p.blocks?.some((b) => b.kind === "table" && b.head.length === 0 && b.context) ? ["the table's column headings, which are not quoted, printed above its rows for context"] : [],
   ...p.layoutLost ?? [],
   ...p.blocks || runInQuotation(p.text) === p.text ? [] : ["inner double quotation marks printed as single"]
 ];
@@ -47381,7 +47822,7 @@ var rt = 57;
 function it(e) {
   return !isNaN(e) && nt <= e && e <= rt;
 }
-function at6(e, t) {
+function at7(e, t) {
   let n = Object.create(null), r = new ot(e), i = Math.floor(e.length * 0.4) + 1;
   for (let e of t) {
     let t = r.measure(e, i);
@@ -48132,7 +48573,7 @@ var qt = class {
   }
 };
 function Jt(e, t) {
-  return Xe("the enum value", at6(t, e.getValues().map((e) => e.name)));
+  return Xe("the enum value", at7(t, e.getValues().map((e) => e.name)));
 }
 function Yt(e, t) {
   return Bt(t) || o2(false, `${e} values must be an object with value names as keys.`), Object.entries(t).map(([t, n]) => (Bt(n) || o2(false, `${e}.${t} must refer to an object with a "value" key representing an internal value but got: ${S(n)}.`), {
@@ -49478,7 +49919,7 @@ function dr(e, t, n) {
   }).map((e) => e.name);
 }
 function fr(e, t) {
-  return O(e) || k(e) ? at6(t, Object.keys(e.getFields())) : [];
+  return O(e) || k(e) ? at7(t, Object.keys(e.getFields())) : [];
 }
 function pr(e) {
   return {
@@ -49507,7 +49948,7 @@ function mr(e) {
     Argument(t) {
       let n = e.getArgument(), r = e.getFieldDef(), i = e.getParentType();
       if (!n && r && i) {
-        let n = t.name.value, a = at6(n, r.args.map((e) => e.name));
+        let n = t.name.value, a = at7(n, r.args.map((e) => e.name));
         e.reportError(new h3(`Unknown argument "${n}" on field "${i.name}.${r.name}".` + Xe(a), { nodes: t }));
       }
     }
@@ -49529,7 +49970,7 @@ function hr(e) {
       for (let t of n.arguments) {
         let n = t.name.value;
         if (!i.includes(n)) {
-          let a = at6(n, i);
+          let a = at7(n, i);
           e.reportError(new h3(`Unknown argument "${n}" on directive "@${r}".` + Xe(a), { nodes: t }));
         }
       }
@@ -49628,7 +50069,7 @@ function br(e) {
       let n = c[2] ?? o, r = n != null && Sr(n);
       if (r && xr.includes(l))
         return;
-      let a = at6(l, r ? xr.concat(i) : i);
+      let a = at7(l, r ? xr.concat(i) : i);
       e.reportError(new h3(`Unknown type "${l}".` + Xe(a), { nodes: t }));
     }
   } };
@@ -50049,7 +50490,7 @@ function $r(e) {
         e.reportError(new h3(`Cannot extend non-${t} type "${i}".`, { nodes: a ? [a, r] : r }));
       }
     } else {
-      let a = at6(i, Object.keys({
+      let a = at7(i, Object.keys({
         ...n,
         ...t?.getTypeMap()
       }));
@@ -50216,7 +50657,7 @@ function di(e, t, n, r) {
       }
       for (let i of Object.keys(e))
         if (!a[i]) {
-          let a = at6(i, Object.keys(t.getFields()));
+          let a = at7(i, Object.keys(t.getFields()));
           n(W(r), e, new h3(`Field "${i}" is not defined by type "${t.name}".` + Xe(a)));
         }
       if (t.isOneOf) {
@@ -50692,7 +51133,7 @@ function Bi(e) {
     ObjectField(t) {
       let n = I(e.getParentInputType());
       if (!e.getInputType() && j(n)) {
-        let r = at6(t.name.value, Object.keys(n.getFields()));
+        let r = at7(t.name.value, Object.keys(n.getFields()));
         e.reportError(new h3(`Field "${t.name.value}" is not defined by type "${n.name}".` + Xe(r), { nodes: t }));
       }
     },
@@ -54312,18 +54753,18 @@ import {
   appendFileSync,
   closeSync as closeSync2,
   existsSync as existsSync2,
-  lstatSync as lstatSync2,
+  lstatSync as lstatSync3,
   mkdirSync as mkdirSync2,
   openSync as openSync2,
-  readdirSync,
-  readFileSync as readFileSync3,
+  readdirSync as readdirSync2,
+  readFileSync as readFileSync4,
   readSync,
   realpathSync as realpathSync3,
   renameSync as renameSync2,
   rmSync as rmSync2,
   writeFileSync as writeFileSync2
 } from "fs";
-import { dirname as dirname2, isAbsolute, join as join3, relative, resolve, sep as sep2 } from "path";
+import { dirname as dirname2, isAbsolute, join as join4, relative, resolve, sep as sep2 } from "path";
 
 // packages/workspace/src/assets.ts
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "fs";
@@ -54363,9 +54804,60 @@ function readAsset(root, path, limit = MOST_ASSET_BYTES) {
   }
 }
 
+// packages/workspace/src/documents.ts
+import { lstatSync as lstatSync2, readdirSync, readFileSync as readFileSync2 } from "fs";
+import { join as join2 } from "path";
+var MOST_FILES = 50000;
+function filesUnder(root, start, dotted) {
+  const out = [];
+  const walk = (parts) => {
+    if (out.length >= MOST_FILES)
+      return;
+    let names;
+    try {
+      names = readdirSync(join2(root, ...parts));
+    } catch {
+      return;
+    }
+    for (const name of names.sort(compareCodePoints)) {
+      if (name.startsWith(".") && !dotted)
+        continue;
+      const path = [...parts, name];
+      let stat;
+      try {
+        stat = lstatSync2(join2(root, ...path));
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory())
+        walk(path);
+      else if (stat.isFile())
+        out.push(path.join("/"));
+    }
+  };
+  walk(start);
+  return out;
+}
+function readDocuments(root, patterns) {
+  const roots = patterns.map((pattern) => {
+    const base = patternBase(pattern);
+    const dotted = pattern.split("/").some((p) => p.startsWith(".") && p !== "..");
+    return { pattern, paths: filesUnder(root, base, dotted).filter((path) => patternMatches(pattern, path)) };
+  });
+  const paths = [...new Set(roots.flatMap((r) => r.paths))].sort(compareCodePoints);
+  const files = paths.map((path) => {
+    try {
+      return { path, bytes: new Uint8Array(readFileSync2(join2(root, path))) };
+    } catch {
+      return { path };
+    }
+  });
+  return { roots, files };
+}
+
 // packages/workspace/src/staged.ts
-import { existsSync, mkdirSync, readFileSync as readFileSync2, realpathSync as realpathSync2, renameSync, rmSync, writeFileSync } from "fs";
-import { dirname, join as join2 } from "path";
+import { existsSync, mkdirSync, readFileSync as readFileSync3, realpathSync as realpathSync2, renameSync, rmSync, writeFileSync } from "fs";
+import { dirname, join as join3 } from "path";
 var LOCK = ".stemma/write.lock";
 var JOURNAL = ".stemma/journal.json";
 var STAGING = ".stemma/staging";
@@ -54381,7 +54873,7 @@ var running = (pid) => {
   }
 };
 var held2 = new Map;
-var keyOf2 = (root) => join2(realpathSync2(root), LOCK);
+var keyOf2 = (root) => join3(realpathSync2(root), LOCK);
 function createLock(path) {
   const take = () => writeFileSync(path, `${process.pid}
 `, { flag: "wx" });
@@ -54392,7 +54884,7 @@ function createLock(path) {
       throw error;
     let holder;
     try {
-      holder = Number(readFileSync2(path, "utf8").trim());
+      holder = Number(readFileSync3(path, "utf8").trim());
     } catch (gone) {
       if (gone.code !== "ENOENT")
         throw gone;
@@ -54450,20 +54942,20 @@ function move(root, journal) {
     renameSync(staged, target);
   }
   rmSync(safeTarget(root, JOURNAL), { force: true });
-  rmSync(join2(root, STAGING), { recursive: true, force: true });
+  rmSync(join3(root, STAGING), { recursive: true, force: true });
 }
 function finishInterrupted(root) {
   const path = safeTarget(root, JOURNAL);
   if (!existsSync(path)) {
-    rmSync(join2(root, STAGING), { recursive: true, force: true });
+    rmSync(join3(root, STAGING), { recursive: true, force: true });
     return;
   }
-  const journal = JSON.parse(readFileSync2(path, "utf8"));
+  const journal = JSON.parse(readFileSync3(path, "utf8"));
   if (!/^[0-9a-z]{8,40}$/.test(journal.token) || !Array.isArray(journal.files) || !journal.files.every(writable))
     throw new UnsafePath(JOURNAL);
   move(root, journal);
 }
-var writeInterrupted = (root) => existsSync(join2(root, JOURNAL));
+var writeInterrupted = (root) => existsSync(join3(root, JOURNAL));
 // packages/workspace/src/fetch.ts
 var FETCH_LIMITS = { bytes: 200 * 1024 * 1024, milliseconds: 300000, redirects: 5 };
 // packages/workspace/src/inputs.ts
@@ -54474,11 +54966,11 @@ var CHUNK = 1 << 20;
 var ENTRY_BYTES = 4 * 1024 * 1024;
 // packages/workspace/src/index.ts
 function sourceFile(root, path) {
-  const full = join3(root, path);
+  const full = join4(root, path);
   try {
-    if (!lstatSync2(full).isFile())
+    if (!lstatSync3(full).isFile())
       return { path };
-    return { path, bytes: new Uint8Array(readFileSync3(full)) };
+    return { path, bytes: new Uint8Array(readFileSync4(full)) };
   } catch {
     return { path };
   }
@@ -54486,7 +54978,7 @@ function sourceFile(root, path) {
 function listFiles(root, directory) {
   let stat;
   try {
-    stat = lstatSync2(join3(root, directory));
+    stat = lstatSync3(join4(root, directory));
   } catch {
     return [];
   }
@@ -54494,20 +54986,20 @@ function listFiles(root, directory) {
     return [{ path: directory }];
   let names;
   try {
-    names = readdirSync(join3(root, directory));
+    names = readdirSync2(join4(root, directory));
   } catch {
     return [{ path: directory }];
   }
   return names.filter((name) => !name.startsWith(".")).flatMap((name) => {
     const path = `${directory}/${name}`;
-    const entry = lstatSync2(join3(root, path));
+    const entry = lstatSync3(join4(root, path));
     return entry.isDirectory() ? listFiles(root, path) : [sourceFile(root, path)];
   });
 }
 function isBinary(path) {
   let handle;
   try {
-    if (!lstatSync2(path).isFile())
+    if (!lstatSync3(path).isFile())
       return false;
     handle = openSync2(path, "r");
     const head = Buffer.alloc(8000);
@@ -54525,7 +55017,7 @@ var UNTRACKED_DIRECTORIES = new Set(["build", "node_modules"]);
 function walk2(root, directory = "") {
   let entries;
   try {
-    entries = readdirSync(join3(root, directory), { withFileTypes: true });
+    entries = readdirSync2(join4(root, directory), { withFileTypes: true });
   } catch {
     return [];
   }
@@ -54542,7 +55034,7 @@ function repositoryFiles(root) {
 }
 var kind = (path) => {
   try {
-    const stat = lstatSync2(path);
+    const stat = lstatSync3(path);
     return stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other";
   } catch (error) {
     const code = error.code;
@@ -54551,8 +55043,8 @@ var kind = (path) => {
 };
 function readReport(root) {
   const path = "report/report.json";
-  const directory = kind(join3(root, "report"));
-  if (directory === "missing" || !existsSync2(join3(root, path)))
+  const directory = kind(join4(root, "report"));
+  if (directory === "missing" || !existsSync2(join4(root, path)))
     return;
   if (directory !== "directory")
     return { spec: { path }, problem: "report is not a plain directory, so nothing in it is read." };
@@ -54571,7 +55063,7 @@ function readReport(root) {
   if (name.includes("\\") || name.includes("\x00") || /^[A-Za-z]:/.test(name) || parts.some((p) => p === "" || p === "." || p === "..")) {
     return { spec, problem: "The template that report.json names is not a file path inside report/, so it is not read." };
   }
-  const inside = parts.slice(0, -1).every((_, i) => kind(join3(root, "report", ...parts.slice(0, i + 1))) === "directory");
+  const inside = parts.slice(0, -1).every((_, i) => kind(join4(root, "report", ...parts.slice(0, i + 1))) === "directory");
   const template = `report/${name}`;
   return { spec, template: inside ? sourceFile(root, template) : { path: template } };
 }
@@ -54582,10 +55074,11 @@ function readProject(root) {
     sources: listFiles(root, "sources"),
     manuscript: listFiles(root, "manuscript"),
     research: listFiles(root, "research"),
-    binaries: () => repositoryFiles(root).filter((path) => !/^(records|sources)\//.test(path) && isBinary(join3(root, path))).sort(),
-    asset: (path) => readAsset(root, path)
+    binaries: () => repositoryFiles(root).filter((path) => !/^(records|sources)\//.test(path) && isBinary(join4(root, path))).sort(),
+    asset: (path) => readAsset(root, path),
+    documents: (patterns) => readDocuments(root, patterns)
   };
-  if (existsSync2(join3(root, "rules.md")))
+  if (existsSync2(join4(root, "rules.md")))
     content.rules = sourceFile(root, "rules.md");
   const report = readReport(root);
   if (report)
@@ -54609,7 +55102,7 @@ function safeTarget(root, path) {
   if (!inside(realpathSync3(root), realpathSync3(parent)))
     throw new UnsafePath(path);
   try {
-    if (!lstatSync2(full).isFile())
+    if (!lstatSync3(full).isFile())
       throw new UnsafePath(path);
   } catch (error) {
     if (error instanceof UnsafePath)
@@ -54624,7 +55117,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.26",
+  version: "0.0.27",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
