@@ -20,6 +20,11 @@
       "name": "helix",
       "description": "HELIX methodology, artifact catalog, and routing skill for AI-assisted development.",
       "source": "./plugins/helix"
+    },
+    {
+      "name": "innsigle",
+      "description": "Content provenance and maker's seals for published work: sync Claude Code and Antigravity session transcripts, propose honest colophons, and sign or verify seals.",
+      "source": "./plugins/innsigle"
     }
   ]
 }

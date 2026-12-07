@@ -101286,6 +101286,9 @@ async function openPdf(bytes, assets, quiet = false, asHeld = false) {
   return { pdfjs, task };
 }
 
+// packages/records/src/documents.ts
+var compiled = new Map;
+
 // packages/records/src/json.ts
 import { createHash } from "crypto";
 function sha256(data) {
@@ -101409,7 +101412,7 @@ var NUMBER = "(?:\\d{1,3}|[A-Z])(?:\\.\\d{1,3})*";
 var SECTION_NUMBER = new RegExp(`^${NUMBER}$`);
 var QUOTED = "\u201C[^\u201C\u201D]+\u201D";
 var LIST = "\\d{1,5}(?:[-\u2013]\\d{1,5})?(?:, \\d{1,5}(?:[-\u2013]\\d{1,5})?)*";
-var PLACE = new RegExp(`(?:(${QUOTED}(?: > ${QUOTED})*)|(${NUMBER}))(?:, paras?\\. (${LIST}))?(?:$|; (?!$))`, "y");
+var PLACE = new RegExp(`(?:(?:#([^\\s,;\u201C\u201D]{1,200}) > )?(${QUOTED}(?: > ${QUOTED})*)|(${NUMBER}))(?:, paras?\\. (${LIST}))?(?:$|; (?!$))`, "y");
 // packages/records/src/search-fold.ts
 var LETTERS = {
   "\xE6": "ae",

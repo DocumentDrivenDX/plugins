@@ -120123,7 +120123,61 @@ var init_pdf_worker = __esm(() => {
 
 // packages/cli/src/preview-worker.ts
 import { mkdirSync as mkdirSync5, rmSync as rmSync7 } from "fs";
-import { join as join10 } from "path";
+import { join as join11 } from "path";
+
+// packages/records/src/documents.ts
+function segmentsOf(value) {
+  if (value === "" || value.includes("\\") || value.includes("\x00") || value.startsWith("/") || /^[A-Za-z]:/.test(value))
+    return;
+  const parts = value.split("/");
+  let up = 0;
+  while (parts[up] === "..")
+    up++;
+  const rest = parts.slice(up);
+  if (rest.length === 0 || rest.some((p) => p === "" || p === "." || p === ".."))
+    return;
+  return parts;
+}
+var GLOB = /[*?[\]{}]/;
+var isDocumentPath = (value) => segmentsOf(value) !== undefined && !GLOB.test(value);
+function isDocumentPattern(value) {
+  const parts = segmentsOf(value);
+  return parts !== undefined && !/[[\]{}]/.test(value) && parts.every((p) => p === "**" || !p.includes("**"));
+}
+function patternBase(pattern) {
+  const parts = pattern.split("/");
+  const base = [];
+  for (const part of parts.slice(0, -1)) {
+    if (GLOB.test(part))
+      break;
+    base.push(part);
+  }
+  return base;
+}
+var escape2 = (text) => text.replace(/[.+^$()|\\/]/g, "\\$&");
+function segmentSource(segment) {
+  const lead = segment.startsWith(".") ? "" : "(?!\\.)";
+  return lead + segment.split("").map((c) => c === "*" ? "[^/]*" : c === "?" ? "[^/]" : escape2(c)).join("");
+}
+var compiled = new Map;
+function patternMatches(pattern, path) {
+  let regex = compiled.get(pattern);
+  if (!regex) {
+    const parts = pattern.split("/");
+    let source = "";
+    parts.forEach((part, i) => {
+      const last = i === parts.length - 1;
+      if (part === "**")
+        source += last ? "(?:(?!\\.)[^/]+(?:/(?!\\.)[^/]+)*)?" : "(?:(?!\\.)[^/]+/)*";
+      else
+        source += segmentSource(part) + (last ? "" : "/");
+    });
+    regex = new RegExp(`^${source}$`);
+    compiled.set(pattern, regex);
+  }
+  return regex.test(path);
+}
+var documentPatterns = (settings) => settings !== null && typeof settings === "object" && Array.isArray(settings.documents) ? settings.documents.filter((p) => typeof p === "string" && isDocumentPattern(p)) : [];
 
 // packages/records/src/json.ts
 import { createHash } from "crypto";
@@ -120823,6 +120877,20 @@ function commitOf(host, path) {
     return at(3, ["src", "raw"].includes(path[2] ?? ""));
   return at(4, ["src", "raw"].includes(path[2] ?? "") && path[3] === "commit");
 }
+function releaseTagOf(host, path) {
+  const rest = path.at(-1) === "" ? path.slice(0, -1) : path;
+  const dash = rest.indexOf("-");
+  const step = host === "github.com" && rest.length === 5 && rest[2] === "releases" && rest[3] === "tag" ? rest[4] : dash >= 2 && rest.length === dash + 3 && rest[dash + 1] === "releases" ? rest[dash + 2] : undefined;
+  if (step === undefined || step === "")
+    return;
+  let tag;
+  try {
+    tag = decodeURIComponent(step);
+  } catch {
+    return;
+  }
+  return /^[^\s/\p{Cc}\p{Cf}]{1,100}$/u.test(tag) ? tag : undefined;
+}
 function versionInAddress(address) {
   const url = web(address);
   if (!url)
@@ -120843,6 +120911,9 @@ function versionInAddress(address) {
     const number = rfc.exec(url.pathname)?.[1];
     return number ? found(`RFC ${number}`, "rfc_address") : undefined;
   }
+  const tag = releaseTagOf(host, path);
+  if (tag)
+    return found(tag, "release_tag_address");
   const commit = commitOf(host, path);
   return commit ? found(commit, "commit_address") : undefined;
 }
@@ -121798,6 +121869,9 @@ var TYPES = {
     },
     table: {
       type: "string"
+    },
+    columns: {
+      type: "string"
     }
   },
   Passage: {
@@ -122496,6 +122570,9 @@ var TYPES = {
       ]
     },
     passage: {
+      type: "string"
+    },
+    document: {
       type: "string"
     }
   },
@@ -123685,6 +123762,14 @@ var TYPES = {
     },
     voice_profile: {
       type: "string"
+    },
+    reviewers: {
+      type: "string",
+      many: true
+    },
+    documents: {
+      type: "string",
+      many: true
     }
   },
   CandidateOrigin: {
@@ -124797,7 +124882,8 @@ var TYPES = {
         "rfc_address",
         "commit_address",
         "plan_path_address",
-        "gutenberg_header"
+        "gutenberg_header",
+        "release_tag_address"
       ]
     },
     repository_file: {
@@ -125160,6 +125246,35 @@ var TYPES = {
       type: "string"
     }
   },
+  PageDate: {
+    says: {
+      type: "string",
+      required: true,
+      values: [
+        "published",
+        "modified"
+      ]
+    },
+    date: {
+      type: "string",
+      required: true
+    },
+    written: {
+      type: "string",
+      required: true
+    },
+    from: {
+      type: "string",
+      required: true,
+      values: [
+        "meta_ms_date",
+        "meta_article_published_time",
+        "meta_article_modified_time",
+        "json_ld_date_published",
+        "json_ld_date_modified"
+      ]
+    }
+  },
   Upstream: {
     schema: {
       type: "string",
@@ -125243,8 +125358,15 @@ var TYPES = {
         "rfc_address",
         "commit_address",
         "plan_path_address",
-        "gutenberg_header"
+        "gutenberg_header",
+        "release_tag_address"
       ]
+    },
+    page_dates: {
+      type: {
+        value: "PageDate"
+      },
+      many: true
     },
     repository_file: {
       type: {
@@ -127144,6 +127266,9 @@ function checkRules(record, problems) {
       problems.push(invalid("sentence_digest_mismatch", "/sentence/sha256"));
     }
   }
+  if (record.kind === "citation" && typeof record.document === "string" && !isDocumentPath(record.document)) {
+    problems.push(invalid("bad_address", "/document"));
+  }
 }
 function validateRecord(record, path) {
   const problems = [];
@@ -127192,6 +127317,12 @@ function validateProject(settings) {
   const problems = [];
   const references = [];
   checkShape("Project", settings, "", "project", problems, references);
+  if (isObject(settings) && Array.isArray(settings.documents)) {
+    settings.documents.forEach((pattern, i) => {
+      if (typeof pattern === "string" && !isDocumentPattern(pattern))
+        problems.push(invalid("bad_address", `/documents/${i}`));
+    });
+  }
   return { problems, references };
 }
 
@@ -127493,6 +127624,14 @@ function loadSources(sources) {
   }));
   return { manifests, texts, partFiles, stray };
 }
+function readOnce(content, settings) {
+  let read;
+  return () => {
+    const patterns = documentPatterns(settings.data);
+    read ??= patterns.length === 0 || !content.documents ? { roots: patterns.map((pattern) => ({ pattern, paths: [] })), files: [] } : content.documents(patterns);
+    return read;
+  };
+}
 function loadCorpus(content) {
   const settings = loadFile(content.settings, "project");
   const found = loadSources(content.sources);
@@ -127522,7 +127661,7 @@ function loadCorpus(content) {
     checkReferences(file, byId, unreadableIds);
   checkAdmissions(records, byId);
   const texts = new Map(found.texts.flatMap((t) => idOf(t.manifest) ? [[idOf(t.manifest), t]] : []));
-  const corpus = { settings, records, partFiles: found.partFiles, texts, sources: content.sources, byId, manuscript: content.manuscript, research: content.research, binaries: content.binaries ?? (() => []), asset: content.asset ?? (() => ({ problem: "not_here" })) };
+  const corpus = { settings, records, partFiles: found.partFiles, texts, sources: content.sources, byId, manuscript: content.manuscript, research: content.research, binaries: content.binaries ?? (() => []), asset: content.asset ?? (() => ({ problem: "not_here" })), documents: readOnce(content, settings) };
   if (content.rules)
     corpus.rules = content.rules;
   if (content.report)
@@ -127588,7 +127727,7 @@ var NUMBER = "(?:\\d{1,3}|[A-Z])(?:\\.\\d{1,3})*";
 var SECTION_NUMBER = new RegExp(`^${NUMBER}$`);
 var QUOTED = "\u201C[^\u201C\u201D]+\u201D";
 var LIST = "\\d{1,5}(?:[-\u2013]\\d{1,5})?(?:, \\d{1,5}(?:[-\u2013]\\d{1,5})?)*";
-var PLACE = new RegExp(`(?:(${QUOTED}(?: > ${QUOTED})*)|(${NUMBER}))(?:, paras?\\. (${LIST}))?(?:$|; (?!$))`, "y");
+var PLACE = new RegExp(`(?:(?:#([^\\s,;\u201C\u201D]{1,200}) > )?(${QUOTED}(?: > ${QUOTED})*)|(${NUMBER}))(?:, paras?\\. (${LIST}))?(?:$|; (?!$))`, "y");
 function paragraphList(text) {
   const out = [];
   for (const piece of text.split(/\s*,\s*/)) {
@@ -127615,7 +127754,7 @@ function writeParagraphs(numbers, dash = "-") {
 }
 var paragraphWords = (numbers, dash) => `${numbers.length > 1 ? "paras." : "para."} ${writeParagraphs(numbers, dash)}`;
 var placeText = (place) => {
-  const name = place.number ?? (place.headings ?? []).map((h) => `\u201C${h}\u201D`).join(" > ");
+  const name = place.number ?? `${place.anchor !== undefined ? `#${place.anchor} > ` : ""}${(place.headings ?? []).map((h) => `\u201C${h}\u201D`).join(" > ")}`;
   return place.paragraphs && place.paragraphs.length > 0 ? `${name}, ${paragraphWords(place.paragraphs, "-")}` : name;
 };
 var writePlaces = (places) => places.map(placeText).join("; ");
@@ -127626,11 +127765,11 @@ function readPlaces(value) {
     const found = PLACE.exec(value);
     if (!found)
       return;
-    const paragraphs = found[3] === undefined ? undefined : paragraphList(found[3]);
-    if (found[3] !== undefined && !paragraphs)
+    const paragraphs = found[4] === undefined ? undefined : paragraphList(found[4]);
+    if (found[4] !== undefined && !paragraphs)
       return;
     out.push({
-      ...found[1] !== undefined ? { headings: found[1].slice(1, -1).split("\u201D > \u201C") } : { number: found[2] },
+      ...found[2] !== undefined ? { ...found[1] !== undefined ? { anchor: found[1] } : {}, headings: found[2].slice(1, -1).split("\u201D > \u201C") } : { number: found[3] },
       ...paragraphs ? { paragraphs } : {}
     });
   }
@@ -127665,6 +127804,8 @@ function printedPlaces(value) {
     const headings = place.headings.map((h) => `\u201C${h}\u201D`);
     const own = headings.pop();
     const names = [own, ...headings.reverse()].join(" under ");
+    if (place.anchor !== undefined)
+      return `${names} (#${place.anchor})${paragraphs ? `, ${paragraphs}` : ""}`;
     return paragraphs ? `${names.slice(0, -1)},\u201D ${paragraphs}` : names;
   }).join("; ");
 }
@@ -127839,11 +127980,19 @@ var TEMPLATES = {
   "construct.credit:check_error": CHECK_FAILED,
   "claim.inactive:claim_retired": explain("A passage in the manuscript is marked as asserting a claim that has been retired. The mark now links the text to nothing.", "A retired claim is one that is no longer held. Text still marked with it may argue something you gave up, and nothing now records what that text rests on.", ["Reread the passage. If it still says something you hold, put the ID of a claim in effect in its mark (the evidence names a replacement where one is recorded). If not, revise or remove the words. If they assert no recorded claim, remove the claim mark and keep the text. Writing can carry on meanwhile."]),
   "claim.inactive:check_error": CHECK_FAILED,
+  "review.listed:not_listed": explain("A record names a person who is not on the project's list of reviewers in stemma.json.", "The project counts only the people on that list as human review. A name off it may be someone the list leaves out, a name spelled another way, or a name nobody on the project gave, so what the record says this person wrote, reviewed or decided is not what the project counts as a person's review. Nothing was refused, and the record and its review mark are unchanged.", ["Look at the record and at who the evidence names. If the person should count, a person on the project adds the name, written exactly as the record has it, to reviewers in stemma.json; an assistant never adds a name to it. If the name is a listed reviewer's written another way, or nobody on the project gave it, a person can review the record again under their listed name. A person may also explain or dismiss this finding. Writing can carry on meanwhile."]),
+  "review.listed:check_error": CHECK_FAILED,
   "cite.unlinked:no_claim": explain("A citation is linked to no recorded claim, so nothing says what it is cited for. It is listed for information.", "Without that link, nothing records which assertion this source is meant to bear on, so whether the source supports it cannot be followed or judged.", ['Nothing needs doing. To link it to a claim you hold: in a manuscript, enclose the words and the citation in a claim mark naming that claim, as in [the words [@key page="3"]]{.claim ids="clm-\u2026"}; without a manuscript, the citation record names it in `claims`. Many citations, such as pointers to further reading, are rightly linked to none.'], ["link_claim"]),
   "cite.unlinked:check_error": CHECK_FAILED,
   "takeover.removal:claim_uncited": explain("You removed a citation from this claim in a round, and the claim has no other citation.", "The claim now stands in your text with no source. Nothing shows that it is supported, and removing the citation did not make it so.", ["Cite a source for it inside its claim mark in the chapter file, reword the claim (`record edit`), or retire it. If it needs no citation, dismiss this finding and say why (`annotate`). Never add a source you have not read to clear this. Writing and builds can carry on meanwhile."], ["add_citation"]),
   "takeover.removal:manuscript_unreadable": explain("Whether a claim you removed a citation from is cited again could not be checked: a manuscript file was not read.", "The unreadable file may be where the claim stands, with or without a citation.", ["Repair the chapter file named in the record.valid finding, then run `check` again."]),
   "takeover.removal:check_error": CHECK_FAILED,
+  "document.sentence:sentence_stale": explain("A citation record says a sentence of a document outside the manuscript cites a passage, and the document no longer holds that sentence.", "The document's words have changed since the citation was recorded, so the record may no longer say what the document cites, and a reader cannot see which passage stands behind what it says now.", ["Find the sentence in the document named in the evidence. If its new words still rest on the same passage, record them again (`report record` with the sentence's `document`) and retire this record. If the sentence is gone, retire this record. Stemma never changes the document itself: edit it through the tool that governs it, if at all."]),
+  "document.sentence:quotation_not_cited": explain("A sentence of a document outside the manuscript quotes words that none of the passages its citations name holds.", QUOTE_WHY, ["Compare the quoted words in the evidence with the passages the sentence cites. If the words are right, capture the passage that holds them and record the sentence again with it. If the document misquotes, correct it through the tool that governs it, then record the sentence again; Stemma never changes the document."]),
+  "document.sentence:root_matches_nothing": explain("A pattern in `documents` in stemma.json matches no file, so nothing under it was read.", "Citations recorded for documents under this pattern cannot be compared with them, so they are unchecked.", ["Check the pattern against where the documents are: it is relative to the folder that holds stemma.json, as in ../docs/**/*.md. Correct it with a text editor, or remove it if the documents have moved away for good."]),
+  "document.sentence:document_not_in_roots": explain("A citation record names a document that no pattern in `documents` in stemma.json matches, so the document was not read.", "Stemma reads only the documents the project names, so this citation's sentence is unchecked.", ["If the document belongs to the project, add a pattern that matches it to `documents` in stemma.json. If the record names the wrong path, retire it and record the sentence again with the right `document`."]),
+  "document.sentence:document_unread": explain("A citation record names a document under a document root that is missing or cannot be read as UTF-8 text, so its sentence was not compared.", "Until the document can be read, nothing shows whether it still holds the recorded sentence.", ["Check that the document is where the record says, relative to the folder that holds stemma.json, and that it is a UTF-8 Markdown file. If it was renamed, record its sentences again under the new path and retire the old records."]),
+  "document.sentence:check_error": CHECK_FAILED,
   "draft.marked:no_key_and_locator": explain("A passage is marked as needing a source, and neither it nor its sentence has a citation with both a source key and a locator, such as a page.", "A reader cannot tell where this assertion comes from or where to look, and it may rest on nothing that anyone has read.", ["If you have a source for it, cite it in the passage or its sentence with a key and a locator, ideally from a captured passage so that both are copied. If you have none yet, leave the mark: it keeps the gap in view. If the assertion needs no source, remove the mark. Never add a source you have not read to clear this."], ["add_citation"]),
   "draft.marked:check_error": CHECK_FAILED,
   "quote.self:own_claim": explain("Words quoted and attributed to a source are the words, or part of the words, of a claim recorded as your own argument.", "A reader would take your argument to be what the source says, so that it appears to have support it may not have.", ["Look at the source's page. If the words are yours, remove the quotation marks and cite the source only for what it says. If they are the source's, the claim repeats them: reword the claim as your own argument, or record that it is not your own (`own`: false). The quote.present result says whether the source's text holds the words. Writing can carry on meanwhile."]),
@@ -129610,9 +129759,12 @@ function tablePart(block, from, to) {
   if (!touched.every((row) => row.whole))
     return {};
   const heads = touched.filter((row) => row.index < header).length;
+  const delimiter = (cells) => `|${" --- |".repeat(cells.length)}`;
   return {
-    table: touched.flatMap((row, i) => heads > 0 && i === heads - 1 ? [pipeRow(row.cells), `|${" --- |".repeat(row.cells.length)}`] : [pipeRow(row.cells)]).join(`
-`)
+    table: touched.flatMap((row, i) => heads > 0 && i === heads - 1 ? [pipeRow(row.cells), delimiter(row.cells)] : [pipeRow(row.cells)]).join(`
+`),
+    ...heads === 0 && header > 0 ? { columns: [...rows.slice(0, header).map(pipeRow), delimiter(rows[header - 1])].join(`
+`) } : {}
   };
 }
 function keepsLayout(manifest) {
@@ -129644,11 +129796,11 @@ function recordedLayout(passage) {
   for (const piece of passage.layout) {
     if (!isObject(piece) || piece.role !== "preformatted" && piece.role !== "table")
       return;
-    const { start, end, table } = piece;
+    const { start, end, table, columns } = piece;
     if (typeof start !== "number" || typeof end !== "number" || start < at || end <= start)
       return;
     at = end;
-    pieces.push({ role: piece.role, start, end, ...typeof table === "string" ? { table } : {} });
+    pieces.push({ role: piece.role, start, end, ...typeof table === "string" ? { table } : {}, ...typeof columns === "string" ? { columns } : {} });
   }
   return pieces;
 }
@@ -129801,6 +129953,8 @@ function sectionsNamed(view, place) {
     const above = sections[i].under.slice(sections[i].under.length - wanted.length);
     return above.length === wanted.length && above.every((u, n) => alike(sections[u].heading) === wanted[n]);
   });
+  if (place.anchor !== undefined)
+    return nearest.filter((i) => sections[wanted.length === 0 ? i : sections[i].under.at(-wanted.length)].anchor === place.anchor);
   return nearest.length > 0 ? nearest : matches;
 }
 var sectionedViews = (views) => views.filter((v) => !v.paged && sectionsOf(v).length > 0);
@@ -131407,6 +131561,8 @@ var LIMITS = {
   pdf_pieces: 7000000,
   pdf_piece_held_bytes: 160
 };
+// packages/core/src/passage-batch.ts
+var KEYS = new Set(["source", "words", "row", "table"]);
 // packages/core/src/corpus-search.ts
 var CORPUS_METHOD = "Each query was looked for as written, in the stored text of each source (the main text and the notes), ignoring the case of letters and also inside longer words. " + "Paraphrases, other spellings, other languages, pictures, and site furniture or running heads are not searched.";
 
@@ -131568,6 +131724,8 @@ var SHOWN_EVIDENCE = {
     "source_files_with_no_text"
   ])
 };
+// packages/core/src/status.ts
+var ACCEPTING = new Set(["agrees", "corrected"]);
 // packages/graph/src/content.ts
 var PIECE = 1 << 20;
 // packages/graph/src/project.ts
@@ -131795,6 +131953,7 @@ function exportBlockers(corpus) {
   ];
 }
 // packages/publish/src/blocks.ts
+var COLUMNS_SHOWN = "Column headings from the source table, shown for context; they are not quoted.";
 var ROWS_NOT_KEPT = "only part of a row of a table is quoted, so its cells are not marked: the quoted rows are printed as lines in a fixed-width face, and may not read as exact. Quote whole rows to keep the cells";
 var blockPlain = (block) => block.kind === "table" ? [...block.head, ...block.rows].map((cells) => cells.join(" ")).join(`
 `) : block.text;
@@ -131802,7 +131961,7 @@ function mapBlock(block, change) {
   if (block.kind !== "table")
     return { ...block, text: change(block.text) };
   const cells = (rows) => rows.map((row) => row.map(change));
-  return { kind: "table", head: cells(block.head), rows: cells(block.rows) };
+  return { kind: "table", head: cells(block.head), rows: cells(block.rows), ...block.context ? { context: block.context } : {} };
 }
 function quoteBlocks(segments, prose) {
   const blocks = [];
@@ -131840,7 +131999,8 @@ function quoteBlocks(segments, prose) {
       const own = points.slice(piece.start, piece.end).join("");
       if (piece.role === "table" && piece.table !== undefined) {
         const { rows, header } = pieceRows(piece.table);
-        blocks.push({ kind: "table", head: rows.slice(0, header), rows: rows.slice(header) });
+        const context = header === 0 && piece.columns !== undefined ? pieceRows(piece.columns).rows : [];
+        blocks.push({ kind: "table", head: rows.slice(0, header), rows: rows.slice(header), ...context.length > 0 ? { context } : {} });
       } else {
         if (piece.role === "table")
           lost.add(ROWS_NOT_KEPT);
@@ -131853,6 +132013,7 @@ function quoteBlocks(segments, prose) {
   });
   return { blocks, lost: [...lost] };
 }
+var topRows = (block) => block.head.length > 0 ? block.head : block.context ?? [];
 var ADVANCE = 0.6021;
 var TEXT_WIDTH = { body: 440, note: 428 };
 var SIZE = { body: 8.8, note: 7.2 };
@@ -131881,7 +132042,7 @@ function typstLimits(block, place, widths = TEXT_WIDTH, pdf = "report.pdf") {
   }
   if (block.kind !== "prose" && strings.some((s) => WIDE.test(s)))
     out.push(`${pdf} may not show East Asian characters in this block, which its pinned faces may lack`);
-  if (block.kind === "table" && new Set([...block.head, ...block.rows].map((row) => row.length)).size > 1) {
+  if (block.kind === "table" && new Set([...topRows(block), ...block.rows].map((row) => row.length)).size > 1) {
     out.push("the table's rows have different numbers of cells, so shorter rows end in empty cells and columns may not line up");
   }
   return out;
@@ -131905,10 +132066,13 @@ function typstBlock(block, place, text, widths = TEXT_WIDTH, fixed = '"DejaVu Sa
 #raw(block: true, ${literal(shown)})
 ]`;
   }
-  const width = Math.max(...[...block.head, ...block.rows].map((row) => row.length));
-  const cells = (row) => Array.from({ length: width }, (_, i) => `[#${literal(row[i] ?? "")}]`).join(", ");
-  const head = block.head.length > 0 ? [`table.header(${block.head.map(cells).join(", ")}),`] : [];
-  return [open, `#table(columns: ${width},`, ...head, ...block.rows.map((row) => `${cells(row)},`), ")", "]"].join(`
+  const shown = block.head.length === 0 && block.context ? block.context : undefined;
+  const top = shown ?? block.head;
+  const width = Math.max(...[...top, ...block.rows].map((row) => row.length));
+  const cells = (row, context = false) => Array.from({ length: width }, (_, i) => context ? `[#emph[#${literal(row[i] ?? "")}]]` : `[#${literal(row[i] ?? "")}]`).join(", ");
+  const head = top.length > 0 ? [`table.header(${top.map((row) => cells(row, shown !== undefined)).join(", ")}),`] : [];
+  const note = shown ? [`#text(size: 0.85em, style: "italic")[#${literal(COLUMNS_SHOWN)}]`] : [];
+  return [open, `#table(columns: ${width},`, ...head, ...block.rows.map((row) => `${cells(row)},`), ")", ...note, "]"].join(`
 `);
 }
 
@@ -140646,8 +140810,8 @@ function queryTypst(typst, root, input, label, systemFonts = false) {
 var WITHHELD_PATH = "Withheld: it holds what looks like a path on someone's machine.";
 var FILE_FIELDS = new Set(["file", "local-url", "localfile", "pdf", "path"]);
 // packages/cli/src/chapter-build.ts
-import { existsSync as existsSync6, lstatSync as lstatSync4, mkdirSync as mkdirSync4, mkdtempSync as mkdtempSync3, readdirSync as readdirSync2, readFileSync as readFileSync7, renameSync as renameSync4, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "fs";
-import { join as join9 } from "path";
+import { existsSync as existsSync6, lstatSync as lstatSync5, mkdirSync as mkdirSync4, mkdtempSync as mkdtempSync3, readdirSync as readdirSync3, readFileSync as readFileSync8, renameSync as renameSync4, rmSync as rmSync6, writeFileSync as writeFileSync6 } from "fs";
+import { join as join10 } from "path";
 
 // packages/extract/src/index.ts
 import { existsSync as existsSync3 } from "fs";
@@ -141083,18 +141247,18 @@ import {
   appendFileSync,
   closeSync as closeSync2,
   existsSync as existsSync5,
-  lstatSync as lstatSync3,
+  lstatSync as lstatSync4,
   mkdirSync as mkdirSync3,
   openSync as openSync2,
-  readdirSync,
-  readFileSync as readFileSync6,
+  readdirSync as readdirSync2,
+  readFileSync as readFileSync7,
   readSync,
   realpathSync as realpathSync4,
   renameSync as renameSync3,
   rmSync as rmSync5,
   writeFileSync as writeFileSync5
 } from "fs";
-import { dirname as dirname3, isAbsolute as isAbsolute2, join as join8, relative as relative2, resolve as resolve2, sep as sep3 } from "path";
+import { dirname as dirname3, isAbsolute as isAbsolute2, join as join9, relative as relative2, resolve as resolve2, sep as sep3 } from "path";
 
 // packages/workspace/src/assets.ts
 import { closeSync, constants, fstatSync, lstatSync as lstatSync2, openSync, readFileSync as readFileSync4, realpathSync as realpathSync2 } from "fs";
@@ -141134,9 +141298,60 @@ function readAsset(root, path, limit = MOST_ASSET_BYTES) {
   }
 }
 
+// packages/workspace/src/documents.ts
+import { lstatSync as lstatSync3, readdirSync, readFileSync as readFileSync5 } from "fs";
+import { join as join7 } from "path";
+var MOST_FILES = 50000;
+function filesUnder(root, start, dotted) {
+  const out = [];
+  const walk = (parts) => {
+    if (out.length >= MOST_FILES)
+      return;
+    let names;
+    try {
+      names = readdirSync(join7(root, ...parts));
+    } catch {
+      return;
+    }
+    for (const name of names.sort(compareCodePoints)) {
+      if (name.startsWith(".") && !dotted)
+        continue;
+      const path = [...parts, name];
+      let stat;
+      try {
+        stat = lstatSync3(join7(root, ...path));
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory())
+        walk(path);
+      else if (stat.isFile())
+        out.push(path.join("/"));
+    }
+  };
+  walk(start);
+  return out;
+}
+function readDocuments(root, patterns) {
+  const roots = patterns.map((pattern) => {
+    const base = patternBase(pattern);
+    const dotted = pattern.split("/").some((p) => p.startsWith(".") && p !== "..");
+    return { pattern, paths: filesUnder(root, base, dotted).filter((path) => patternMatches(pattern, path)) };
+  });
+  const paths = [...new Set(roots.flatMap((r) => r.paths))].sort(compareCodePoints);
+  const files = paths.map((path) => {
+    try {
+      return { path, bytes: new Uint8Array(readFileSync5(join7(root, path))) };
+    } catch {
+      return { path };
+    }
+  });
+  return { roots, files };
+}
+
 // packages/workspace/src/staged.ts
-import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync5, realpathSync as realpathSync3, renameSync as renameSync2, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "fs";
-import { dirname as dirname2, join as join7 } from "path";
+import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync6, realpathSync as realpathSync3, renameSync as renameSync2, rmSync as rmSync4, writeFileSync as writeFileSync4 } from "fs";
+import { dirname as dirname2, join as join8 } from "path";
 var LOCK = ".stemma/write.lock";
 var JOURNAL = ".stemma/journal.json";
 var STAGING = ".stemma/staging";
@@ -141152,7 +141367,7 @@ var running = (pid) => {
   }
 };
 var held = new Map;
-var keyOf = (root) => join7(realpathSync3(root), LOCK);
+var keyOf = (root) => join8(realpathSync3(root), LOCK);
 function createLock(path) {
   const take = () => writeFileSync4(path, `${process.pid}
 `, { flag: "wx" });
@@ -141163,7 +141378,7 @@ function createLock(path) {
       throw error;
     let holder;
     try {
-      holder = Number(readFileSync5(path, "utf8").trim());
+      holder = Number(readFileSync6(path, "utf8").trim());
     } catch (gone) {
       if (gone.code !== "ENOENT")
         throw gone;
@@ -141221,20 +141436,20 @@ function move(root, journal) {
     renameSync2(staged, target);
   }
   rmSync4(safeTarget(root, JOURNAL), { force: true });
-  rmSync4(join7(root, STAGING), { recursive: true, force: true });
+  rmSync4(join8(root, STAGING), { recursive: true, force: true });
 }
 function finishInterrupted(root) {
   const path = safeTarget(root, JOURNAL);
   if (!existsSync4(path)) {
-    rmSync4(join7(root, STAGING), { recursive: true, force: true });
+    rmSync4(join8(root, STAGING), { recursive: true, force: true });
     return;
   }
-  const journal = JSON.parse(readFileSync5(path, "utf8"));
+  const journal = JSON.parse(readFileSync6(path, "utf8"));
   if (!/^[0-9a-z]{8,40}$/.test(journal.token) || !Array.isArray(journal.files) || !journal.files.every(writable))
     throw new UnsafePath(JOURNAL);
   move(root, journal);
 }
-var writeInterrupted = (root) => existsSync4(join7(root, JOURNAL));
+var writeInterrupted = (root) => existsSync4(join8(root, JOURNAL));
 // packages/workspace/src/fetch.ts
 var FETCH_LIMITS = { bytes: 200 * 1024 * 1024, milliseconds: 300000, redirects: 5 };
 // packages/workspace/src/inputs.ts
@@ -141245,11 +141460,11 @@ var CHUNK = 1 << 20;
 var ENTRY_BYTES = 4 * 1024 * 1024;
 // packages/workspace/src/index.ts
 function sourceFile(root, path) {
-  const full = join8(root, path);
+  const full = join9(root, path);
   try {
-    if (!lstatSync3(full).isFile())
+    if (!lstatSync4(full).isFile())
       return { path };
-    return { path, bytes: new Uint8Array(readFileSync6(full)) };
+    return { path, bytes: new Uint8Array(readFileSync7(full)) };
   } catch {
     return { path };
   }
@@ -141257,7 +141472,7 @@ function sourceFile(root, path) {
 function listFiles(root, directory) {
   let stat;
   try {
-    stat = lstatSync3(join8(root, directory));
+    stat = lstatSync4(join9(root, directory));
   } catch {
     return [];
   }
@@ -141265,20 +141480,20 @@ function listFiles(root, directory) {
     return [{ path: directory }];
   let names;
   try {
-    names = readdirSync(join8(root, directory));
+    names = readdirSync2(join9(root, directory));
   } catch {
     return [{ path: directory }];
   }
   return names.filter((name) => !name.startsWith(".")).flatMap((name) => {
     const path = `${directory}/${name}`;
-    const entry = lstatSync3(join8(root, path));
+    const entry = lstatSync4(join9(root, path));
     return entry.isDirectory() ? listFiles(root, path) : [sourceFile(root, path)];
   });
 }
 function isBinary(path) {
   let handle;
   try {
-    if (!lstatSync3(path).isFile())
+    if (!lstatSync4(path).isFile())
       return false;
     handle = openSync2(path, "r");
     const head = Buffer.alloc(8000);
@@ -141296,7 +141511,7 @@ var UNTRACKED_DIRECTORIES = new Set(["build", "node_modules"]);
 function walk2(root, directory = "") {
   let entries;
   try {
-    entries = readdirSync(join8(root, directory), { withFileTypes: true });
+    entries = readdirSync2(join9(root, directory), { withFileTypes: true });
   } catch {
     return [];
   }
@@ -141313,7 +141528,7 @@ function repositoryFiles(root) {
 }
 var kind = (path) => {
   try {
-    const stat = lstatSync3(path);
+    const stat = lstatSync4(path);
     return stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other";
   } catch (error) {
     const code = error.code;
@@ -141322,8 +141537,8 @@ var kind = (path) => {
 };
 function readReport(root) {
   const path = "report/report.json";
-  const directory = kind(join8(root, "report"));
-  if (directory === "missing" || !existsSync5(join8(root, path)))
+  const directory = kind(join9(root, "report"));
+  if (directory === "missing" || !existsSync5(join9(root, path)))
     return;
   if (directory !== "directory")
     return { spec: { path }, problem: "report is not a plain directory, so nothing in it is read." };
@@ -141342,7 +141557,7 @@ function readReport(root) {
   if (name.includes("\\") || name.includes("\x00") || /^[A-Za-z]:/.test(name) || parts.some((p) => p === "" || p === "." || p === "..")) {
     return { spec, problem: "The template that report.json names is not a file path inside report/, so it is not read." };
   }
-  const inside = parts.slice(0, -1).every((_, i) => kind(join8(root, "report", ...parts.slice(0, i + 1))) === "directory");
+  const inside = parts.slice(0, -1).every((_, i) => kind(join9(root, "report", ...parts.slice(0, i + 1))) === "directory");
   const template = `report/${name}`;
   return { spec, template: inside ? sourceFile(root, template) : { path: template } };
 }
@@ -141353,10 +141568,11 @@ function readProject(root) {
     sources: listFiles(root, "sources"),
     manuscript: listFiles(root, "manuscript"),
     research: listFiles(root, "research"),
-    binaries: () => repositoryFiles(root).filter((path) => !/^(records|sources)\//.test(path) && isBinary(join8(root, path))).sort(),
-    asset: (path) => readAsset(root, path)
+    binaries: () => repositoryFiles(root).filter((path) => !/^(records|sources)\//.test(path) && isBinary(join9(root, path))).sort(),
+    asset: (path) => readAsset(root, path),
+    documents: (patterns) => readDocuments(root, patterns)
   };
-  if (existsSync5(join8(root, "rules.md")))
+  if (existsSync5(join9(root, "rules.md")))
     content.rules = sourceFile(root, "rules.md");
   const report = readReport(root);
   if (report)
@@ -141380,7 +141596,7 @@ function safeTarget(root, path) {
   if (!inside(realpathSync4(root), realpathSync4(parent)))
     throw new UnsafePath(path);
   try {
-    if (!lstatSync3(full).isFile())
+    if (!lstatSync4(full).isFile())
       throw new UnsafePath(path);
   } catch (error) {
     if (error instanceof UnsafePath)
@@ -141395,7 +141611,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.26",
+  version: "0.0.27",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
@@ -141469,17 +141685,17 @@ var beyondAscii = (typ) => [...new Set(typ)].filter((c) => c.codePointAt(0) > 12
 async function absentCharacters(characters, rules, system, typst, staging) {
   if (characters.length === 0)
     return [];
-  writeFileSync6(join9(staging, "glyphs.typ"), [
+  writeFileSync6(join10(staging, "glyphs.typ"), [
     "#set page(width: 80pt, height: 80pt, margin: 10pt)",
     ...rules,
     ...characters.map((c, i) => `${i > 0 ? `#pagebreak()
 ` : ""}#${literal(c)};`)
   ].join(`
 `));
-  compileTypst(typst, staging, join9(staging, "glyphs.typ"), join9(staging, "glyphs.pdf"), system);
-  const absent = (await emptyGlyphPages(new Uint8Array(readFileSync7(join9(staging, "glyphs.pdf"))))).map((page) => characters[page - 1]);
-  rmSync6(join9(staging, "glyphs.typ"));
-  rmSync6(join9(staging, "glyphs.pdf"));
+  compileTypst(typst, staging, join10(staging, "glyphs.typ"), join10(staging, "glyphs.pdf"), system);
+  const absent = (await emptyGlyphPages(new Uint8Array(readFileSync8(join10(staging, "glyphs.pdf"))))).map((page) => characters[page - 1]);
+  rmSync6(join10(staging, "glyphs.typ"));
+  rmSync6(join10(staging, "glyphs.pdf"));
   return absent;
 }
 async function lacksCharacters(book, typst, staging) {
@@ -141489,13 +141705,13 @@ async function lacksCharacters(book, typst, staging) {
 var ASSETS2 = "assets";
 function refusedImages(images, typst, staging) {
   const refused = new Map;
-  const probe = join9(staging, "probe.typ");
+  const probe = join10(staging, "probe.typ");
   for (const image of images.placed) {
     writeFileSync6(probe, `#set page(width: 600pt, height: auto)
 #image(${literal(image.asset)}, width: 100pt)
 `);
     try {
-      compileTypst(typst, staging, probe, join9(staging, "probe.pdf"));
+      compileTypst(typst, staging, probe, join10(staging, "probe.pdf"));
     } catch (error) {
       if (!(error instanceof TypesettingFailed))
         throw error;
@@ -141503,15 +141719,15 @@ function refusedImages(images, typst, staging) {
     }
   }
   rmSync6(probe, { force: true });
-  rmSync6(join9(staging, "probe.pdf"), { force: true });
+  rmSync6(join10(staging, "probe.pdf"), { force: true });
   return refused;
 }
 async function typesetBook(corpus, plan, mode, typst, staging) {
   let images = plan;
   let added = [];
-  mkdirSync4(join9(staging, ASSETS2), { recursive: true });
+  mkdirSync4(join10(staging, ASSETS2), { recursive: true });
   for (const image of images.placed)
-    writeFileSync6(join9(staging, image.asset), image.bytes);
+    writeFileSync6(join10(staging, image.asset), image.bytes);
   let book = buildBook(corpus, mode, added, setImages(images));
   let installed;
   const held = (family) => (installed ??= new Set(installedFamilies(typst).map((f) => f.toLowerCase()))).has(family.toLowerCase());
@@ -141521,8 +141737,8 @@ async function typesetBook(corpus, plan, mode, typst, staging) {
       book = buildBook(corpus, mode, added, setImages(images));
   }
   const typeset = () => {
-    writeFileSync6(join9(staging, "book.typ"), book.typ);
-    compileTypst(typst, staging, join9(staging, "book.typ"), join9(staging, "book.pdf"), book.fonts.system);
+    writeFileSync6(join10(staging, "book.typ"), book.typ);
+    compileTypst(typst, staging, join10(staging, "book.typ"), join10(staging, "book.pdf"), book.fonts.system);
   };
   try {
     typeset();
@@ -141547,7 +141763,7 @@ var reasonGiven = (error, staging) => /(?:^|: )error: (.*)$/m.exec(error.message
 var PAGE_LABEL = "<stemma-glyph>";
 function pagesOf(typst, book, characters, staging) {
   const set = literal(`[${characters.join("")}]`);
-  const input = join9(staging, "pages.typ");
+  const input = join10(staging, "pages.typ");
   writeFileSync6(input, `#show regex(${set}): it => it + context [#metadata((it.text, here().page()))${PAGE_LABEL}]
 ${book.typ}`);
   const pages = new Map;
@@ -141575,7 +141791,7 @@ function placesOf(corpus, book, character) {
   });
 }
 async function readGlyphs(corpus, book, notFound, typst, staging) {
-  const pdf = readFileSync7(join9(staging, "book.pdf"));
+  const pdf = readFileSync8(join10(staging, "book.pdf"));
   const notes = [];
   const faces = [...new Set([...pdf.toString("latin1").matchAll(/\/BaseFont\s*\/(?:[A-Z]{6}\+)?([^\s/<>[\]()]+)/g)].map((m) => m[1].replace(/-Identity-H$/, "")))].sort();
   const fromThisComputer = book.fonts.system ? faces.filter((face) => !builtInFace(face)) : [];
@@ -141710,7 +141926,7 @@ async function typesetPreview(corpus, shown, { root, identity, data, directory }
   const { book, images, added, glyphs } = typeset;
   const linked = buildBook(corpus, "draft", added, new Map(images.placed.map((p) => [p.key, p])), { linked: true });
   const pages = await linkedPages(corpus, linked, "draft", { dataIdentity: identity, version: VERSION }, typst, directory);
-  rmSync7(join10(directory, ASSETS2), { recursive: true, force: true });
+  rmSync7(join11(directory, ASSETS2), { recursive: true, force: true });
   const unconverted = images.unplaced.filter((u) => u.reason === "no_converter").map((u) => u.figure.id);
   const reasons = [
     ...unconverted.length > 0 ? [`The figure(s) ${unconverted.join(", ")} need a converter, which a preview never runs, so a box stands for each. A build that names the converter places the picture.`] : [],
