@@ -19915,6 +19915,60 @@ function versionWords(version, basis) {
   return `${version} (${words})`;
 }
 
+// packages/records/src/verbatim.ts
+var SPACE = /\p{White_Space}/u;
+var SPACES = /^\p{White_Space}+|\p{White_Space}+$/gu;
+var MARK = /\p{M}/u;
+function fold(original) {
+  const out = [];
+  const from = [];
+  const to = [];
+  const first = [];
+  const push = (text, start, end) => {
+    for (let k = 0;k < text.length; k++) {
+      out.push(text[k]);
+      from.push(start);
+      to.push(end);
+      first.push(k === 0);
+    }
+  };
+  for (let i = 0;i < original.length; ) {
+    if (SPACE.test(original[i])) {
+      let end = i + 1;
+      while (end < original.length && SPACE.test(original[end]))
+        end++;
+      push(" ", i, end);
+      i = end;
+      continue;
+    }
+    let end = i + String.fromCodePoint(original.codePointAt(i)).length;
+    while (end < original.length) {
+      const next = String.fromCodePoint(original.codePointAt(end));
+      if (!MARK.test(next))
+        break;
+      end += next.length;
+    }
+    push(original.slice(i, end).normalize("NFC"), i, end);
+    i = end;
+  }
+  return { text: out.join(""), from, to, first };
+}
+function findVerbatim(text, words) {
+  const exact = text.indexOf(words);
+  if (exact !== -1 && words !== "")
+    return { start: exact, end: exact + words.length };
+  const sought = fold(words.replace(SPACES, "")).text;
+  if (sought === "")
+    return;
+  const hay = fold(text);
+  for (let at = hay.text.indexOf(sought);at !== -1; at = hay.text.indexOf(sought, at + 1)) {
+    const after = at + sought.length;
+    if (hay.first[at] && (after === hay.text.length || hay.first[after]))
+      return { start: hay.from[at], end: hay.to[after - 1] };
+  }
+  return;
+}
+
 // packages/records/src/repository.ts
 import { createHash as createHash2 } from "crypto";
 var gitBlobId = (bytes) => createHash2("sha1").update(`blob ${bytes.length}\x00`).update(bytes).digest("hex");
@@ -25889,7 +25943,7 @@ function supportVerdictProblems(record, passageText) {
   if (typeof record.quoted === "string") {
     if (record.quoted.trim() === "")
       out.push({ code: "empty_value", field: "/quoted" });
-    else if (typeof passageText === "string" && !passageText.includes(record.quoted)) {
+    else if (typeof passageText === "string" && !findVerbatim(passageText, record.quoted)) {
       out.push({ code: "support_quote_not_in_passage", field: "/quoted" });
     }
   }
@@ -27192,6 +27246,8 @@ var TEMPLATES = {
   "quote.page:place_unknown": explain("Where the quoted words lie could not be compared with the locator: that part of the text has no such page label, chapter, section or paragraph.", PAGE_WHY, ["Establish the page labels (`source pages`, `source label`) from what shows them, or cite a locator the source's text has."], ["relabel"]),
   "quote.page:check_error": CHECK_FAILED,
   "locator.extent:outside_extent": explain("A citation's locator is outside the extent recorded for the work.", LOCATOR_WHY, ["Check the locator against the work and correct it. If the recorded extent is wrong, correct the source record."], ["repoint"]),
+  "locator.extent:crosses_chapter": explain("A cited page range runs across more than one chapter of the book.", LOCATOR_WHY, ["Check the page range against the book's chapters and cite the chapter the words come from, or cite each chapter's pages on its own."], ["repoint"]),
+  "locator.extent:wrong_chapter": explain("A citation's pages fall in a different chapter of the same book.", LOCATOR_WHY, ["Check the page range against that chapter and correct the citation, or cite the chapter the pages belong to."], ["repoint"]),
   "locator.extent:outside_page_map": explain("A cited page, chapter or paragraph is outside those in your source files.", LOCATOR_WHY, ["Check the number against the source and correct it. If it is right, your source file holds only part of the work or leaves that page without a label."], ["repoint", "capture_source"]),
   "locator.extent:section_not_found": explain("A citation names a section, or a paragraph within one, that is not among the headings and paragraphs in your source files.", LOCATOR_WHY, ["Find the words with `passage find`, capture them, and cite the passage, so that the section and paragraph are copied. If the locator is right, your source file may hold only part of the work."], ["repoint", "capture_passage"]),
   "locator.extent:page_not_mapped": explain("A cited page falls between labelled pages, on a page with no established label, so it could not be checked.", UNLOCATED_WHY, ["Look at the page. If its number can be established, add it to the page map and run `source label`."], ["relabel"]),
@@ -27295,7 +27351,7 @@ var PROBLEMS = {
   choice_not_by_person: "a round choice is the author's, so it names a person who made it, not a model or software",
   choice_digests_differ: "a round choice that gives claim digests gives one for each claim it names",
   support_not_separate: "a claim-support judgment is saved only when it was made in a context separate from the one that drafted the claim",
-  support_quote_not_in_passage: "the words a claim-support judgment quotes are not in the passage it judged, character for character",
+  support_quote_not_in_passage: "the words a claim-support judgment quotes are not in the passage it judged, character for character apart from white space and the Unicode spelling of the same characters",
   support_problem_on_supported: "a verdict of supported names no problem; a claim that goes beyond, overstates or reverses its passage is partly supported or unsupported",
   support_not_by_model: "a claim-support verdict is a model's judgment, so the stamp of who checked names a model",
   empty_value: "the value is empty",
@@ -27463,10 +27519,10 @@ var LIGATURES = {
 var QUOTES = { "\u201C": '"', "\u201D": '"', "\u2018": "'", "\u2019": "'" };
 var SOFT_HYPHEN = "\xAD";
 var LETTER2 = /\p{L}/u;
-var MARK = /\p{M}/u;
+var MARK2 = /\p{M}/u;
 function joinAfter(text, at) {
   let back = at - 1;
-  while (back >= 0 && (text[back] === SOFT_HYPHEN || MARK.test(text[back])))
+  while (back >= 0 && (text[back] === SOFT_HYPHEN || MARK2.test(text[back])))
     back--;
   if (!LETTER2.test(codeBefore(text, back + 1)))
     return;
@@ -27545,7 +27601,7 @@ function stretchAt(stretches, at) {
   const found = stretches[firstWhere(stretches.length, (i) => stretches[i].end > at)];
   return found && found.start <= at ? found : undefined;
 }
-function fold(original, side, preformatted = []) {
+function fold2(original, side, preformatted = []) {
   const chunks = [];
   let out = [];
   const origins = new Origins;
@@ -27596,7 +27652,7 @@ function fold(original, side, preformatted = []) {
     let end = i + String.fromCodePoint(original.codePointAt(i)).length;
     while (end < original.length) {
       const next = String.fromCodePoint(original.codePointAt(end));
-      if (!MARK.test(next))
+      if (!MARK2.test(next))
         break;
       end += next.length;
     }
@@ -27627,7 +27683,7 @@ function fold(original, side, preformatted = []) {
     starts: (at) => origins.starts(at)
   };
 }
-var foldQuotation = (quotation) => fold(quotation.trim(), "quotation");
+var foldQuotation = (quotation) => fold2(quotation.trim(), "quotation");
 var WORDISH = /[\p{L}\p{M}\p{N}]/u;
 var UNSPACED = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}]/u;
 var JOINER = /['\-\u2010]/;
@@ -28222,7 +28278,7 @@ function viewOf(loaded) {
     level: String(conversion.level),
     parts,
     streams,
-    folded: (name) => folded[name] ??= fold(streams[name].text, "stored", name === "main" ? preformatted(view) : []),
+    folded: (name) => folded[name] ??= fold2(streams[name].text, "stored", name === "main" ? preformatted(view) : []),
     part: (index) => byIndex.get(index),
     partsOf: (name, start, end) => streams[name].spans.filter((s) => s.start < end && s.end > start).map((s) => s.index),
     address: (name, start, end) => streams[name].spans.filter((s) => s.start < end && s.end > start).map((s) => {
@@ -29167,7 +29223,7 @@ function splitSentences(text, whole = [], references = []) {
 // packages/manuscript/src/styling.ts
 var VARIANTS = ["*", "_"].flatMap((emphasis) => ["**", "__"].flatMap((strong) => ["strong", "emphasis"].map((first) => ({ first, emphasis, strong }))));
 var keyOf = (s) => s.style === "language" ? JSON.stringify([s.style, s.lang ?? "", s.dir ?? ""]) : s.style;
-var SPACE = /\s/u;
+var SPACE2 = /\s/u;
 var WORD = /[\p{L}\p{N}\p{M}]/u;
 function trimmed(text, s, drop) {
   let { start, end } = s;
@@ -29177,7 +29233,7 @@ function trimmed(text, s, drop) {
     end--;
   return start < end ? { ...s, start, end } : undefined;
 }
-var spaceless = (text, s) => trimmed(text, s, (c) => SPACE.test(c));
+var spaceless = (text, s) => trimmed(text, s, (c) => SPACE2.test(c));
 function normalizeStyles(text, styles) {
   const out = [];
   const open = new Map;
@@ -29241,7 +29297,7 @@ function signature(text, styles) {
   for (const s of styles)
     for (let i = s.start;i < s.end; i++)
       over[i]?.add(keyOf(s));
-  return over.map((keys, i) => SPACE.test(text[i]) || keys.size === 0 ? "" : `${i}:${[...keys].sort().join("+")}`).filter((part) => part !== "").join(",");
+  return over.map((keys, i) => SPACE2.test(text[i]) || keys.size === 0 ? "" : `${i}:${[...keys].sort().join("+")}`).filter((part) => part !== "").join(",");
 }
 function stylesRead(events) {
   const open = new Map;
@@ -29278,10 +29334,10 @@ function unwritten(text, wanted, kept) {
     const held = (i) => kept.some((k) => keyOf(k) === key && k.start <= i && i < k.end);
     let from;
     for (let i = s.start;i <= s.end; i++) {
-      const missing = i < s.end && !held(i) && !SPACE.test(text[i]);
+      const missing = i < s.end && !held(i) && !SPACE2.test(text[i]);
       if (missing)
         from ??= i;
-      else if (from !== undefined && (i === s.end || !SPACE.test(text[i]))) {
+      else if (from !== undefined && (i === s.end || !SPACE2.test(text[i]))) {
         out.push({ style: s.style, text: text.slice(from, i).trimEnd() });
         from = undefined;
       }
@@ -30657,23 +30713,241 @@ function overall(wheres, outside) {
   return { outcome: "pass" };
 }
 var TERMS = new Set(["page", "folio", "chapter", "paragraph", "line"]);
+function pageSpan(text) {
+  const folded = text.trim().replace(/[\u2013\u2014]/g, "-").replace(/\s/g, "");
+  const match = /^(\d+)-(\d+)$/.exec(folded);
+  if (!match)
+    return;
+  const rawFirst = match[1];
+  const rawLast = match[2];
+  const first = Number(rawFirst);
+  let last = Number(rawLast);
+  if (rawLast.length < rawFirst.length) {
+    const prefix = rawFirst.slice(0, rawFirst.length - rawLast.length);
+    last = Number(prefix + rawLast);
+    if (last < first)
+      last = Number(`${Number(prefix) + 1}${rawLast}`);
+  }
+  if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last - first > 5000)
+    return;
+  return { first, last };
+}
+function arabicPages(value, end) {
+  const parts = locatorParts(value, end);
+  if (parts.length === 0)
+    return;
+  const out = [];
+  for (const part of parts) {
+    const first = numberOf(part.first);
+    const last = numberOf(part.last);
+    if (!first || !last || first.style !== "arabic" || last.style !== "arabic" || last.value < first.value)
+      return;
+    out.push({ first: first.value, last: last.value });
+  }
+  return out;
+}
+var relationsOf = (data) => Array.isArray(data.relations) ? data.relations.filter(isObject) : [];
+function parentBook(data) {
+  const parent = relationsOf(data).find((relation) => relation.type === "part_of" && typeof relation.target === "string");
+  return parent ? String(parent.target) : undefined;
+}
+var bookOf = (data) => parentBook(data) ?? String(data.id);
+function labelOf(data) {
+  if (typeof data.citation_key === "string" && data.citation_key.trim() !== "")
+    return data.citation_key;
+  const title = data.title;
+  if (isObject(title) && typeof title.value === "string" && title.value.trim() !== "")
+    return title.value;
+  return "a chapter";
+}
+var newestFirst = (a, b) => String(b.data.queried_at).localeCompare(String(a.data.queried_at)) || (a.path < b.path ? -1 : 1);
+function responseOf(data) {
+  if (typeof data.response !== "string")
+    return;
+  try {
+    const value = JSON.parse(data.response);
+    return isObject(value) ? value : undefined;
+  } catch {
+    return;
+  }
+}
+function catalogueExtent(corpus, source) {
+  for (const file of [...activeWhere(corpus, "resolution", "source", source)].sort(newestFirst)) {
+    if (String(file.data.resolver) !== "crossref")
+      continue;
+    const response = responseOf(file.data);
+    if (!response || Array.isArray(response.chapters) || typeof response.page !== "string")
+      continue;
+    const span = pageSpan(response.page);
+    if (span)
+      return span;
+  }
+  return;
+}
+function recordedSpans(data) {
+  const recorded = (Array.isArray(data.extents) ? data.extents : []).filter(isObject).filter((extent) => extent.label === "page");
+  if (recorded.length === 0)
+    return;
+  return recorded.flatMap((extent) => {
+    const first = numberOf(String(extent.first));
+    const last = numberOf(String(extent.last));
+    if (!first || !last || first.style !== "arabic" || last.style !== "arabic" || last.value < first.value)
+      return [];
+    return [{ first: first.value, last: last.value }];
+  });
+}
+function listSpans(response) {
+  if (!response || !Array.isArray(response.chapters))
+    return;
+  return response.chapters.filter(isObject).flatMap((chapter) => {
+    if (typeof chapter.title !== "string" || typeof chapter.page !== "string")
+      return [];
+    const span = pageSpan(chapter.page);
+    return span ? [{ label: chapter.title, ...span }] : [];
+  });
+}
+function chapterIndex(texts) {
+  return once(texts.corpus, "chapter spans", () => {
+    const byBook = new Map;
+    const add = (book, chapter) => {
+      const list = byBook.get(book);
+      if (list)
+        list.push(chapter);
+      else
+        byBook.set(book, [chapter]);
+    };
+    for (const file of texts.corpus.records) {
+      const data = file.data;
+      if (file.state !== "ok" || data?.kind !== "source" || isRetired(data) || typeof data.id !== "string")
+        continue;
+      const recorded = recordedSpans(data);
+      const catalogue = recorded === undefined ? catalogueExtent(texts.corpus, data.id) : undefined;
+      const spans = recorded ?? (catalogue ? [catalogue] : []);
+      if (spans.length === 0)
+        continue;
+      for (const relation of relationsOf(data)) {
+        if (relation.type !== "part_of" || typeof relation.target !== "string")
+          continue;
+        for (const span of spans)
+          add(relation.target, { label: labelOf(data), ...span, source: data.id });
+      }
+    }
+    const bySource = new Map;
+    for (const file of activeRecords(texts.corpus, "resolution")) {
+      const source = String(file.data.source);
+      const list = bySource.get(source);
+      if (list)
+        list.push(file);
+      else
+        bySource.set(source, [file]);
+    }
+    for (const [source, files] of bySource) {
+      for (const file of files.sort(newestFirst)) {
+        if (String(file.data.resolver) !== "crossref")
+          continue;
+        const spans = listSpans(responseOf(file.data));
+        if (spans === undefined)
+          continue;
+        for (const span of spans)
+          add(source, span);
+        break;
+      }
+    }
+    return byBook;
+  });
+}
+var named = (chapters) => {
+  const seen = new Set;
+  const out = [];
+  for (const chapter of chapters) {
+    const value = `${chapter.label}, pages ${chapter.first}-${chapter.last}`;
+    if (seen.has(value))
+      continue;
+    seen.add(value);
+    out.push(meta2("chapter", value));
+  }
+  return out;
+};
+function heldChapters(parts, chapters) {
+  const holders = chapters.filter((chapter) => parts.every((part) => part.first >= chapter.first && part.last <= chapter.last));
+  const seen = new Set;
+  const unique = holders.filter((chapter) => {
+    const key = `${chapter.first}-${chapter.last}`;
+    if (seen.has(key))
+      return false;
+    seen.add(key);
+    return true;
+  });
+  if (unique.length !== 1)
+    return [];
+  const one = unique[0];
+  return holders.filter((chapter) => chapter.first === one.first && chapter.last === one.last);
+}
+function judgeChapters(parts, chapters) {
+  const seen = new Set;
+  const unique = chapters.filter((chapter) => {
+    const key = `${chapter.first}-${chapter.last}`;
+    if (seen.has(key))
+      return false;
+    seen.add(key);
+    return true;
+  });
+  let crosses = false;
+  let outside = false;
+  for (const part of parts) {
+    const containers = unique.filter((chapter) => part.first >= chapter.first && part.last <= chapter.last);
+    const hit = unique.filter((chapter) => part.first <= chapter.last && chapter.first <= part.last);
+    const separate = hit.filter((chapter) => containers.every((container) => chapter.last < container.first || chapter.first > container.last));
+    if (containers.length >= 1 && separate.length === 0)
+      continue;
+    if (containers.length >= 1 && separate.length > 0 || hit.length >= 2)
+      crosses = true;
+    else
+      outside = true;
+  }
+  if (crosses)
+    return "crosses";
+  if (outside)
+    return "outside";
+  return "inside";
+}
 function judgeLocator(texts, source, locator) {
   const term = String(locator.label);
   const value = String(locator.value);
+  const pages = term === "page" ? arabicPages(value, locator.end) : undefined;
+  const chapters = pages ? chapterIndex(texts).get(bookOf(source)) ?? [] : [];
+  const placed = pages && chapters.length > 0 ? judgeChapters(pages, chapters) : undefined;
+  if (pages && placed === "crosses") {
+    const met = chapters.filter((chapter) => pages.some((part) => part.first <= chapter.last && chapter.first <= part.last));
+    return { outcome: "fail", reason: "crosses_chapter", evidence: named(met) };
+  }
   const recorded = (Array.isArray(source.extents) ? source.extents : []).filter(isObject).filter((e) => e.label === term);
-  if (recorded.length > 0) {
-    const shown = meta2("extent", `${term} ${recorded.map((e) => `${String(e.first)}-${String(e.last)}`).join(", ")} (recorded on the source)`);
-    const ranges = recorded.flatMap((e) => {
+  const catalogue = recorded.length === 0 && term === "page" ? catalogueExtent(texts.corpus, String(source.id)) : undefined;
+  if (recorded.length > 0 || catalogue) {
+    const shown = catalogue ? meta2("extent", `page ${catalogue.first}-${catalogue.last} (in a saved Crossref record)`) : meta2("extent", `${term} ${recorded.map((e) => `${String(e.first)}-${String(e.last)}`).join(", ")} (recorded on the source)`);
+    const ranges = catalogue ? [{ style: "arabic", first: catalogue.first, last: catalogue.last }] : recorded.flatMap((e) => {
       const [first, last] = [numberOf(String(e.first)), numberOf(String(e.last))];
       return first && last && first.style === last.style ? [{ style: first.style, first: first.value, last: last.value }] : [];
     });
+    const compared = catalogue ? [{ label: "page", first: String(catalogue.first), last: String(catalogue.last) }] : recorded;
     const wheres = locatorParts(value, locator.end).map((p) => {
-      if (recorded.some((e) => p.first === p.last && (p.first === e.first || p.first === e.last)))
+      if (compared.some((e) => p.first === p.last && (p.first === e.first || p.first === e.last)))
         return "inside";
       const where = against(p, ranges);
       return where === "gap" ? "outside" : where;
     });
-    return { ...overall(wheres, "outside_extent"), evidence: [shown] };
+    const judged = overall(wheres, "outside_extent");
+    if (judged.outcome === "fail" && pages && parentBook(source)) {
+      const siblings = chapters.filter((chapter) => chapter.source !== String(source.id));
+      const held = siblings.filter((chapter) => pages.some((part) => part.first >= chapter.first && part.last <= chapter.last));
+      if (pages.every((part) => siblings.some((chapter) => part.first >= chapter.first && part.last <= chapter.last))) {
+        return { outcome: "fail", reason: "wrong_chapter", evidence: [shown, ...named(held)] };
+      }
+    }
+    const evidence = [shown];
+    if (judged.outcome === "pass" && pages)
+      evidence.push(...named(heldChapters(pages, chapters)));
+    return { ...judged, evidence };
   }
   const ids = texts.idsOf(String(source.id));
   const unused = ids.filter((id) => !texts.usable(id));
@@ -30698,6 +30972,11 @@ function judgeLocator(texts, source, locator) {
   const mapped = TERMS.has(term) ? mappedPlaces(texts, String(source.id), term) : undefined;
   if (!mapped || mapped.labels.size === 0) {
     const unpaged = (term === "page" || term === "folio") && ids.length > 0 && ids.every((id) => !texts.view(id).paged);
+    if (!unpaged && pages && placed === "inside" && !parentBook(source) && ids.length === 0) {
+      const held = heldChapters(pages, chapters);
+      if (held.length > 0)
+        return { outcome: "pass", evidence: named(held) };
+    }
     return unverifiable("no_extent", ...unpaged ? [meta2("problem", "the source's text here has no pages, so a page number cannot be checked against it")] : []);
   }
   const name = term === "chapter" ? "chapters" : term === "paragraph" ? "paragraphs" : term === "line" ? "lines" : "printed pages";
@@ -30712,7 +30991,10 @@ function judgeLocator(texts, source, locator) {
       return "inside";
     return against(part, ranges);
   });
-  return { ...overall(wheres, "outside_page_map"), evidence };
+  const judged = overall(wheres, "outside_page_map");
+  if (judged.outcome === "pass" && pages)
+    evidence.push(...named(heldChapters(pages, chapters)));
+  return { ...judged, evidence };
 }
 function locatorResults(corpus, texts = new SourceTexts(corpus)) {
   const located = cited(corpus).uses.filter((use) => use.locator && use.matches.length === 1);
@@ -30745,7 +31027,7 @@ function locatorResults(corpus, texts = new SourceTexts(corpus)) {
 // packages/core/src/matching/kept-hyphens.ts
 var EDGES = /^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu;
 var HYPHEN = /[-\u2010\u2011]/gu;
-var folded = (text) => fold(text, "quotation").text;
+var folded = (text) => fold2(text, "quotation").text;
 function keptHyphensIn(quotation, words) {
   const listed = new Map;
   for (const word of words) {
@@ -31178,7 +31460,7 @@ var WHY = {
   no_source_file: "The passage names no source file that this project holds in readable form, so there is no text to show. Nothing is highlighted. Run `check`.",
   damaged_file: "The source file is damaged or breaks a record rule, so none of its text is used. Nothing is highlighted. Run `check` for what is wrong with it."
 };
-var foldStored = (text) => fold(text, "stored");
+var foldStored = (text) => fold2(text, "stored");
 function quotationsAway(exact, quoted, keptHyphens) {
   const words = foldStored(exact);
   return quoted.filter((quotation) => {
@@ -32703,7 +32985,7 @@ function identifierResults(corpus, texts = new SourceTexts(corpus)) {
 var list4 = (value) => Array.isArray(value) ? value.filter(isObject) : [];
 var strings2 = (value) => Array.isArray(value) ? value.filter((v) => typeof v === "string") : [];
 var filled = (value) => typeof value === "string" && value.trim() !== "" ? value : undefined;
-var labelOf = (construct) => isObject(construct.label) ? filled(construct.label.value) : undefined;
+var labelOf2 = (construct) => isObject(construct.label) ? filled(construct.label.value) : undefined;
 var unreadableSource = (corpus, id) => corpus.records.some((f) => (f.state === "unreadable" || f.state === "version_unsupported") && f.path === `records/sources/${id}.json`);
 function constructCompleteResults(corpus) {
   const check = "construct.complete";
@@ -32712,7 +32994,7 @@ function constructCompleteResults(corpus) {
     const ownership = data.ownership === "author" || data.ownership === "borrowed" ? data.ownership : undefined;
     const missing = [...ownership ? [] : ["ownership"], ...filled(data.definition) ? [] : ["definition"]];
     const evidence = [{ name: "construct_file", class: "location", value: construct.path }];
-    const label = labelOf(data);
+    const label = labelOf2(data);
     if (label)
       evidence.push({ name: "construct_label", class: "manuscript", value: label });
     if (Array.isArray(data.origins) && isObject(data.created) && isObject(data.created.by) && data.created.by.kind === "model" && !isReviewed(construct)) {
@@ -32799,7 +33081,7 @@ var escaped2 = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 var register = (corpus) => once(corpus, "construct register", () => {
   const entries = new Map;
   for (const construct of active(corpus, "construct").filter(takesPart)) {
-    const label = labelOf(construct.data)?.trim();
+    const label = labelOf2(construct.data)?.trim();
     if (!label)
       continue;
     const words = plain(label).split(/\s+/);
@@ -33258,7 +33540,7 @@ function documentResults(corpus) {
     const first = sorted[0];
     const quotations = sorted.flatMap((c) => typeof c.data.quotation === "string" ? [c.data.quotation] : []);
     quotedIn(sentence).forEach((words, n) => {
-      const found = quotations.some((q) => findQuotation(fold(q, "stored"), words) !== undefined);
+      const found = quotations.some((q) => findQuotation(fold2(q, "stored"), words) !== undefined);
       out.push(result({
         check: CHECK3,
         outcome: found ? "pass" : "fail",
@@ -34580,7 +34862,7 @@ function ownWords(text) {
   out.push(text.slice(from));
   return out.filter((stretch) => stretch.trim() !== "");
 }
-var ownClaims = (corpus) => once(corpus, "own claims, folded", () => active(corpus, "claim").filter((claim) => isOwn(claim) && typeof claim.data.text === "string").map((claim) => ({ claim, stretches: ownWords(String(claim.data.text)).map((stretch) => fold(stretch, "quotation")) })));
+var ownClaims = (corpus) => once(corpus, "own claims, folded", () => active(corpus, "claim").filter((claim) => isOwn(claim) && typeof claim.data.text === "string").map((claim) => ({ claim, stretches: ownWords(String(claim.data.text)).map((stretch) => fold2(stretch, "quotation")) })));
 var unreadClaims = (corpus) => corpus.records.filter((f) => (f.state === "unreadable" || f.state === "version_unsupported") && f.path.startsWith("records/claims/")).map((f) => f.path);
 var otherFirstCase = (quotation) => quotation.replace(/\p{L}/u, (letter) => {
   const lower = letter.toLowerCase();
@@ -35178,13 +35460,48 @@ function leftOutOf(text, found, sources) {
 
 // packages/core/src/checks/numbers.ts
 var FIGURE = /(?<![\p{L}\p{N}.,])\d+(?:[.,]\d+)*(?:\s?%)?/gu;
+var PIN = /(?<=(?:1[5-9]|20)\d\d[a-z]?\s*[,:;]\s*)(\d+(?:\s*[-\u2013\u2014]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-\u2013\u2014]\s*\d+)?)*)(?=\s*(?:\)|;|\.(?!\d)|\[|,\s*(?:citing|see)\b|$))/gi;
+function pinKey(span) {
+  const text = span.trim().replace(/[\u2013\u2014]/g, "-").replace(/\s/g, "");
+  if (!/^(\d+(?:-\d+)?)(?:,\d+(?:-\d+)?)*$/.test(text))
+    return;
+  const parts = text.split(",").map((part) => {
+    const [rawFirst, rawLast] = part.split("-");
+    const first = Number(rawFirst);
+    if (rawLast === undefined)
+      return `${first}-${first}`;
+    let last = Number(rawLast);
+    if (rawLast.length < rawFirst.length) {
+      const prefix = rawFirst.slice(0, rawFirst.length - rawLast.length);
+      last = Number(prefix + rawLast);
+      if (last < first)
+        last = Number(String(Number(prefix) + 1) + rawLast);
+    }
+    return last < first ? undefined : `${first}-${last}`;
+  });
+  return parts.some((part) => part === undefined) ? undefined : parts.join(",");
+}
+function stripLocatorPins(text, locators) {
+  const keys = new Set(locators.flatMap((locator) => {
+    const key = pinKey(locator);
+    return key === undefined ? [] : [key];
+  }));
+  if (keys.size === 0)
+    return text;
+  return text.replace(PIN, (span) => {
+    const key = pinKey(span);
+    return key !== undefined && keys.has(key) ? " _ " : span;
+  });
+}
 function readNumbers(sentence, quotation, locators = [], sources = []) {
   let text = sentence.replace(/\u201C[^\u201D]*\u201D|"[^"]*"/g, " _ ");
   if (quotation)
     text = text.split(quotation).join(" _ ");
   for (const locator of locators) {
-    text = text.replace(new RegExp(`\\b(?:pp?\\.|pages?|chapters?|ch\\.|paragraphs?)\\s*${locator.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "gi"), " _ ");
+    const body = locator.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[\u2013\u2014-]/g, "[-\\u2013\\u2014]");
+    text = text.replace(new RegExp(`\\b(?:pp?\\.|pages?|chapters?|ch\\.|paragraphs?)\\s*${body}`, "gi"), " _ ");
   }
+  text = stripLocatorPins(text, locators);
   const found = [...text.matchAll(FIGURE)].flatMap((m) => {
     const after = text.slice(m.index + m[0].length);
     const figure = m[0].replace(/\s/g, "");
@@ -35456,7 +35773,7 @@ function footnoteResults(corpus) {
 // packages/core/src/checks/original.ts
 var at5 = (name, value) => ({ name, class: "location", value });
 var meta7 = (name, value) => ({ name, class: "metadata", value });
-function originalResults(corpus, tools) {
+function originalResults(corpus, tools, fresh = new Map) {
   const check = "source.original";
   return activeTexts(corpus).flatMap(([id, text]) => {
     const data = text.manifest.data;
@@ -35486,8 +35803,25 @@ function originalResults(corpus, tools) {
         evidence: [...evidence, ...upstreamWords, meta7("coverage", "not compared with its original: its text is not here")]
       })];
     }
+    const live = fresh.get(id);
+    if (live && live.differing.length > 0) {
+      const shown = live.differing.slice(0, 5).flatMap((p) => p.differences.slice(0, 2).flatMap((d) => [
+        { name: `committed_reading_at_index_${p.index}`, class: "source_text", value: d.reading },
+        { name: `fresh_reading_at_index_${p.index}`, class: "source_text", value: d.other }
+      ]));
+      return [result({
+        ...shared,
+        outcome: "fail",
+        reason: "conversion_differs",
+        locus: `${id}#conversion`,
+        evidence: [...evidence, meta7("differing", `${live.differing.length} of ${live.parts} parts differ, at index ${live.differing.slice(0, 20).map((p) => p.index).join(", ")}`), ...shown]
+      })];
+    }
+    if (live) {
+      return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, meta7("fresh_conversion", `all ${live.parts} parts agree with a conversion of the original made on this computer`)] })];
+    }
     if (runs.length === 0) {
-      return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, meta7("fresh_conversion", "none recorded: this says nothing about the text against the original")] })];
+      return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, meta7("fresh_conversion", "none recorded, and the original was not here to convert again (`ingest` records a comparison only when it finds a difference): this says nothing about the text against the original")] })];
     }
     const run = runs.find((r) => currentRun(r.data, text, tools));
     if (!run) {
@@ -35759,7 +36093,7 @@ var IMPLEMENTED_CHECKS = {
   "source.pages": pageResults,
   "source.labels": labelResults,
   "source.footnotes": footnoteResults,
-  "source.original": (c, x) => originalResults(c, x.tools),
+  "source.original": (c, x) => originalResults(c, x.tools, x.fresh),
   "source.changed": (c, x) => changedResults(c, x.texts),
   "cite.key": citeKeyResults,
   "bib.uncited": uncitedResults,
@@ -35789,9 +36123,9 @@ var IMPLEMENTED_CHECKS = {
   "image.permission": permissionResults,
   "image.resolution": resolutionResults
 };
-function runChecks(corpus, tools, restricted = NO_STORE) {
+function runChecks(corpus, tools, restricted = NO_STORE, fresh) {
   const errors = [];
-  const context = { texts: new SourceTexts(corpus), tools, restricted };
+  const context = { texts: new SourceTexts(corpus), tools, restricted, ...fresh ? { fresh } : {} };
   const results = annotate(corpus, sortResults(Object.entries(IMPLEMENTED_CHECKS).flatMap(([check, run]) => guarded(check, corpus, (c) => run(c, context), errors))));
   const skipped = notRun(corpus);
   const unreviewed = unreviewedItems(corpus);
@@ -37089,6 +37423,8 @@ function planSupportRecord(corpus, request) {
   const stamp = { at: stampTime(request.now), by: { kind: "model", name: String(input.model) } };
   const { schema: _s, locator: _l, source: _w, ...kept } = input;
   const record = { ...kept, schema: RECORD_SCHEMA, id, kind: "support_record", created: stamp, checked: stamp };
+  const span = findVerbatim(passageText, String(input.quoted));
+  record.quoted = passageText.slice(span.start, span.end);
   if (Array.isArray(record.problems) && record.problems.length === 0)
     delete record.problems;
   for (const name of ["model_version", "explanation"])
@@ -39109,7 +39445,7 @@ function planResolution(request) {
       source: request.source,
       resolver: request.resolver,
       identifier: { scheme: request.scheme, value: request.value },
-      query: request.value,
+      query: request.query ?? request.value,
       url: request.url,
       queried_at: at,
       outcome: lookup.outcome,
@@ -39117,6 +39453,48 @@ function planResolution(request) {
       ...lookup.found ? { found: lookup.found } : {}
     })
   };
+}
+function chapterListAddress(isbn) {
+  const bare = isbn.replace(/[-\s]/g, "");
+  if (!/^(?:\d{9}[\dXx]|\d{13})$/.test(bare))
+    throw new InvalidInput(`${isbn} is not an ISBN.`);
+  return `https://api.crossref.org/works?filter=isbn:${bare},type:book-chapter&rows=1000&select=DOI,title,page`;
+}
+function readChapterList(status, body) {
+  if (status === 404)
+    return { outcome: "not_found" };
+  let value;
+  try {
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+  } catch {
+    return { outcome: "error" };
+  }
+  if (!isObject(value))
+    return { outcome: "error" };
+  const message = value.message;
+  if (!isObject(message) || !Array.isArray(message.items))
+    return { outcome: "error" };
+  const chapters = [];
+  for (const item of message.items) {
+    if (!isObject(item) || typeof item.page !== "string" || item.page.trim() === "")
+      continue;
+    const title = strings4(item.title)[0]?.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim() ?? "";
+    if (title === "")
+      continue;
+    const chapter = { title, page: item.page.trim() };
+    if (typeof item.DOI === "string" && item.DOI.trim() !== "")
+      chapter.DOI = item.DOI.trim();
+    chapters.push(chapter);
+  }
+  if (chapters.length === 0)
+    return { outcome: "not_found" };
+  const total = message["total-results"];
+  const response = JSON.stringify({
+    chapters,
+    ...typeof total === "number" && Number.isInteger(total) && total > chapters.length ? { total } : {}
+  });
+  parseJson(canonical({ response }));
+  return { outcome: "found", response };
 }
 // packages/core/src/normalize.ts
 var normalizeText = (text) => text.replace(/^\ufeff/, "").replace(/\r\n?/g, `
@@ -39303,7 +39681,7 @@ function planRetire(corpus, request) {
 var CORPUS_PLACES = 5;
 var CORPUS_METHOD = "Each query was looked for as written, in the stored text of each source (the main text and the notes), ignoring the case of letters and also inside longer words. " + "Paraphrases, other spellings, other languages, pictures, and site furniture or running heads are not searched.";
 var titleOf = (data) => isObject(data.title) && typeof data.title.value === "string" ? data.title.value : undefined;
-function named(data) {
+function named2(data) {
   const key = citationKeys(data)[0];
   const title = titleOf(data);
   return { source: String(data.id), ...key ? { key } : {}, ...title ? { title } : {}, admission: String(data.admission) };
@@ -39321,7 +39699,7 @@ function searchCorpus(corpus, queries) {
   const withText = [];
   const sources = activeRecords(corpus, "source").map((f) => f.data).sort((a, b) => String(a.id) < String(b.id) ? -1 : 1);
   for (const data of sources) {
-    const source = named(data);
+    const source = named2(data);
     const skip = (reason) => unsearched.push({ ...source, reasons: [reason] });
     if (data.admission === "rejected") {
       skip("the author's recorded decision rejects it");
@@ -40075,7 +40453,7 @@ function parseSetup(input) {
 }
 var SAY_REPLACE = (name) => `To replace what is recorded, the author has to choose it: add "${name}" to \`replace\`.`;
 var textOf2 = (value) => typeof value === "string" && value !== "" ? value : undefined;
-var labelOf2 = (construct) => {
+var labelOf3 = (construct) => {
   const label = construct.data.label;
   return isObject(label) ? textOf2(label.value) : undefined;
 };
@@ -40176,10 +40554,10 @@ function planSetup(request) {
   for (const given of stated.constructs) {
     const { label, ...rest } = given;
     const set = { ...rest };
-    statement(`construct:${label}`, shownConstruct(label, set), constructs.filter((f) => labelOf2(f) === label), (f) => shownConstruct(label, f.data), () => add("construct", { label: { value: label }, ...set, review: { state: "unreviewed" } }), (id) => edit(id, set), (f) => Object.entries(set).every(([field, value]) => f.data[field] === value));
+    statement(`construct:${label}`, shownConstruct(label, set), constructs.filter((f) => labelOf3(f) === label), (f) => shownConstruct(label, f.data), () => add("construct", { label: { value: label }, ...set, review: { state: "unreviewed" } }), (id) => edit(id, set), (f) => Object.entries(set).every(([field, value]) => f.data[field] === value));
   }
   for (const construct of constructs) {
-    const label = labelOf2(construct);
+    const label = labelOf3(construct);
     if (label === undefined || stated.constructs.some((c) => c.label === label))
       continue;
     plan.inputs.push({ name: `construct:${label}`, state: "kept", value: shownConstruct(label, construct.data), record: idOf(construct) });
@@ -40485,7 +40863,7 @@ var strings7 = (value) => Array.isArray(value) ? value.filter((v) => typeof v ==
 var textOf3 = (value) => typeof value === "string" ? value : "";
 var markOf = (file) => isReviewed(file) ? "reviewed" : "unreviewed";
 var inEffect2 = (corpus, kind) => activeRecords(corpus, kind).filter((f) => takesPart(f) && idOf(f) !== undefined);
-function named2(corpus, id, kind) {
+function named3(corpus, id, kind) {
   const file = corpus.byId.get(id);
   if (!file?.data)
     return { why: "no record with this ID can be read" };
@@ -40510,7 +40888,7 @@ function planBody(corpus, value) {
     if (!Array.isArray(list) || list.some((id) => typeof id !== "string"))
       throw new InvalidInput(PLAN_SHAPE);
     for (const id of new Set(list)) {
-      const found = named2(corpus, id, kind);
+      const found = named3(corpus, id, kind);
       if ("why" in found)
         throw new InvalidInput(`\`${field}\` names ${id}, but ${found.why}. A plan names only records in effect; planning makes none.`);
       out[field].push(id);
@@ -40568,7 +40946,7 @@ function planPlanRecord(request) {
   if (type === "chapter_spec") {
     onlyFields(value, ["plan_type", "chapter", "body", "claims", "constructs", "methods"]);
     const chapter = statedText(value.chapter, "A chapter specification's chapter");
-    const found = named2(corpus, chapter, "chapter");
+    const found = named3(corpus, chapter, "chapter");
     if ("why" in found)
       throw new InvalidInput(`The specification is for ${chapter}, but ${found.why}. An outline makes the record of a new chapter.`);
     version("chapter_spec", chapter, planBody(corpus, value));
@@ -40601,7 +40979,7 @@ function planPlanRecord(request) {
     let id;
     if (entry.chapter !== undefined) {
       id = statedText(entry.chapter, "A chapter ID");
-      const found = named2(corpus, id, "chapter");
+      const found = named3(corpus, id, "chapter");
       if ("why" in found)
         throw new InvalidInput(`The outline names the chapter ${id}, but ${found.why}.`);
       if (listed.has(id))
@@ -40644,8 +41022,8 @@ function planPlanRecord(request) {
   return out;
 }
 function supportOf(corpus, claims) {
-  const reaches = (claim) => [...supportingPassages(corpus, claim).passages.keys()].some((id) => ("file" in named2(corpus, id, "passage")));
-  const inForce = claims.filter((id) => ("file" in named2(corpus, id, "claim")));
+  const reaches = (claim) => [...supportingPassages(corpus, claim).passages.keys()].some((id) => ("file" in named3(corpus, id, "passage")));
+  const inForce = claims.filter((id) => ("file" in named3(corpus, id, "claim")));
   return { supported: inForce.filter(reaches), without_passage: inForce.filter((id) => !reaches(id)) };
 }
 function outlineCoverage(corpus) {
@@ -40742,7 +41120,7 @@ function planBundle(request) {
     bundle.constructs = inEffect2(corpus, "construct").map((c) => seen(shown(c)));
     return done();
   }
-  const chapter = named2(corpus, request.chapter, "chapter");
+  const chapter = named3(corpus, request.chapter, "chapter");
   if ("why" in chapter)
     throw new InvalidInput(`No chapter can be drafted as ${request.chapter}: ${chapter.why}. An outline makes the record of a new chapter.`);
   const id = request.chapter;
@@ -40760,7 +41138,7 @@ function planBundle(request) {
     bundle.notes_on_use.push("The chapter file cannot be read, so the claims it already links are not listed. `check` says why.");
   const outlineClaims = [...new Set(request.claims ?? [])];
   for (const claim of outlineClaims) {
-    const found = named2(corpus, claim, "claim");
+    const found = named3(corpus, claim, "claim");
     if ("why" in found)
       bundle.left_out.push({ record: claim, why: found.why });
   }
@@ -40771,7 +41149,7 @@ function planBundle(request) {
   ])];
   const chosen = [];
   for (const claim of [...wanted, ...theses.map((t) => idOf(t))]) {
-    const found = named2(corpus, claim, "claim");
+    const found = named3(corpus, claim, "claim");
     if ("file" in found) {
       if (!chosen.includes(found.file))
         chosen.push(found.file);
@@ -40781,7 +41159,7 @@ function planBundle(request) {
   for (const spec of specs) {
     for (const [field, kind] of [["constructs", "construct"], ["methods", "method"]]) {
       for (const record of strings7(spec.data[field])) {
-        const found = named2(corpus, record, kind);
+        const found = named3(corpus, record, kind);
         if ("why" in found)
           bundle.left_out.push({ record, why: found.why });
       }
@@ -40803,14 +41181,14 @@ function planBundle(request) {
       const note = corpus.byId.get(target);
       const held = note?.data?.kind === "note" && !isRetired(note.data) && takesPart(note) ? note : undefined;
       const ids = held ? strings7(held.data.passages) : target.startsWith(KINDS.passage.prefix) ? [target] : [];
-      const live = ids.filter((p) => ("file" in named2(corpus, p, "passage")));
+      const live = ids.filter((p) => ("file" in named3(corpus, p, "passage")));
       for (const passage of ids.filter((p) => !live.includes(p))) {
         if (!bundle.left_out.some((l) => l.record === passage))
-          bundle.left_out.push({ record: passage, why: named2(corpus, passage, "passage").why });
+          bundle.left_out.push({ record: passage, why: named3(corpus, passage, "passage").why });
       }
       live.forEach(addPassage);
       if (target.startsWith(KINDS.note.prefix) && !held && !bundle.left_out.some((l) => l.record === target)) {
-        bundle.left_out.push({ record: target, why: named2(corpus, target, "note").why });
+        bundle.left_out.push({ record: target, why: named3(corpus, target, "note").why });
       }
       return seen({
         record: idOf(attestation),
@@ -41112,7 +41490,7 @@ function locate(chapter, words) {
   };
 }
 var folded2 = (label) => normalizeSentence(label).toLowerCase();
-var labelOf3 = (data) => isObject(data.label) && typeof data.label.value === "string" ? data.label.value : "";
+var labelOf4 = (data) => isObject(data.label) && typeof data.label.value === "string" ? data.label.value : "";
 function planSuggestions(request) {
   const { corpus, actor, token } = request;
   if (actor.kind !== "model") {
@@ -41189,7 +41567,7 @@ function planSuggestions(request) {
     labels.add(folded2(label));
     const definition = given.definition === undefined ? undefined : statedText(given.definition, "A construct's definition");
     refuseUnsafe([label, definition], `Suggested construct ${labels.size}`);
-    add("construct", label, askedPassages(given.passages), heldAs(every("construct").filter((f) => folded2(labelOf3(f.data)) === folded2(label)), "label_in_register", "label_retired"), { label: { value: label }, ...definition === undefined ? {} : { definition } });
+    add("construct", label, askedPassages(given.passages), heldAs(every("construct").filter((f) => folded2(labelOf4(f.data)) === folded2(label)), "label_in_register", "label_retired"), { label: { value: label }, ...definition === undefined ? {} : { definition } });
   }
   if (value.method !== undefined) {
     const given = onlyFields3(value.method, ["statement", "applies_to", "passages"]);
@@ -42404,7 +42782,7 @@ function noteChanges(text, found) {
 }
 var wordsOf = (value) => value.normalize("NFC").match(/[\p{L}\p{N}\p{M}]+/gu) ?? [];
 var markerWords = (items) => items.flatMap((c) => ["prefix", "suffix"].flatMap((part) => wordsOf(c[part] ?? "").length > 0 ? [{ part, value: c[part] }] : []));
-var named3 = (held) => held.map((w) => `${w.part} ${JSON.stringify(w.value)}`).join(", ");
+var named4 = (held) => held.map((w) => `${w.part} ${JSON.stringify(w.value)}`).join(", ");
 function unwritten2(items, written) {
   const left = wordsOf(written);
   return markerWords(items).filter(({ value }) => {
@@ -42421,7 +42799,7 @@ function withoutItem(path, text, id) {
   const { place, index } = placeOf2(text, found);
   const own = markerWords([found.citation]);
   if (own.length > 0) {
-    throw new InvalidInput(`The marker of ${id} holds words of its own (${named3(own)}), and removing it would drop them, so nothing was written. Edit the chapter file by hand: move the words you want to keep into the sentence, or into the prefix or suffix of another item, and take this item's prefix and suffix out. Then run remove again.`);
+    throw new InvalidInput(`The marker of ${id} holds words of its own (${named4(own)}), and removing it would drop them, so nothing was written. Edit the chapter file by hand: move the words you want to keep into the sentence, or into the prefix or suffix of another item, and take this item's prefix and suffix out. Then run remove again.`);
   }
   let changes;
   let dropped = false;
@@ -42455,7 +42833,7 @@ function restored(path, text, id, asFound) {
   }
   const lost = unwritten2(found.cluster, rest);
   if (lost.length > 0) {
-    throw new InvalidInput(`The marker holds words that the text as found does not put back (${named3(lost)}), and restore_text would drop them, so nothing was written. Edit the chapter file by hand: move the words you want to keep into the sentence beside the marker, and take them out of the marker's prefix and suffix. Then run restore_text again.`);
+    throw new InvalidInput(`The marker holds words that the text as found does not put back (${named4(lost)}), and restore_text would drop them, so nothing was written. Edit the chapter file by hand: move the words you want to keep into the sentence beside the marker, and take them out of the marker's prefix and suffix. Then run restore_text again.`);
   }
   const markup = escapeText(rest.replace(/\s+/g, " ").trim());
   const out = apply2(path, text, [{ start: place.start, end: place.end, text: markup }]);
@@ -46074,9 +46452,9 @@ function numberStart(row) {
   return typed && number ? { form: typed[2] ? "stop" : "space", ...number, label: typed[1], length: typed[0].length } : undefined;
 }
 var isSizeHeading = (row, body) => body > 0 && row.size >= body * PDF_RULES.heading_ratio && row.text.length <= PDF_RULES.heading_characters;
-var fold2 = (text) => text.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[\u2019\u2018\u02BC\u2032\u00B4`\uFF07]/g, "'").replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-").toLowerCase().replace(/\s+/g, " ").trim();
+var fold3 = (text) => text.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[\u2019\u2018\u02BC\u2032\u00B4`\uFF07]/g, "'").replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-").toLowerCase().replace(/\s+/g, " ").trim();
 var unmarked = (row) => row.spans.map((span, i) => i > 0 && isRaised(row.line, i) ? "" : row.text.slice(span.start, span.end)).join("").trim();
-var isNotesTitle = (row) => ["notes", "endnotes"].includes(fold2(unmarked(row)));
+var isNotesTitle = (row) => ["notes", "endnotes"].includes(fold3(unmarked(row)));
 var LIST_TITLES = [
   "references",
   "bibliography",
@@ -46090,7 +46468,7 @@ var LIST_TITLES = [
   "select bibliography",
   "selected bibliography"
 ];
-var isListTitle = (row) => LIST_TITLES.includes(fold2(unmarked(row)).replace(/^(?:\d{1,3}(?:\.\d{1,3})*\.?|[ivxl]{1,6}\.)\s+/, "").replace(/\s*:$/, ""));
+var isListTitle = (row) => LIST_TITLES.includes(fold3(unmarked(row)).replace(/^(?:\d{1,3}(?:\.\d{1,3})*\.?|[ivxl]{1,6}\.)\s+/, "").replace(/\s*:$/, ""));
 var PAGE_NUMBER = /^(?:\d{1,4}|[ivxlcdm]+|[IVXLCDM]+)$/;
 var pageNumberValue = (text) => {
   if (!PAGE_NUMBER.test(text))
@@ -56258,7 +56636,7 @@ function index({ projection }) {
   }
   return { entities, out, into };
 }
-var named4 = (made, e) => ({
+var named5 = (made, e) => ({
   type: e.type,
   id: e.key,
   label: String(e.properties.heading),
@@ -56272,7 +56650,7 @@ function recordPage(corpus, made, id) {
     return;
   const { entities, out, into } = index(made);
   const at = keyed(entity.type, entity.key);
-  const connections = (map) => (map.get(at) ?? []).map((l) => ({ relationship: l.relationship, field: l.field, ...named4(made, entities.get(l.other)) }));
+  const connections = (map) => (map.get(at) ?? []).map((l) => ({ relationship: l.relationship, field: l.field, ...named5(made, entities.get(l.other)) }));
   const file = corpus.byId.get(id);
   const seen = new Set;
   const not_shown = (file?.references ?? []).filter((r) => !r.field.startsWith("/legacy/") && !entities.has(keyed(typeOfKind(String(corpus.byId.get(r.id)?.data?.kind)) ?? "", r.id))).flatMap((r) => {
@@ -56283,7 +56661,7 @@ function recordPage(corpus, made, id) {
     return [{ field, id: r.id, ...whyNotShown(corpus, r.id) }];
   });
   return {
-    ...named4(made, entity),
+    ...named5(made, entity),
     type_label: typeLabel(entity.type),
     fields: Object.fromEntries(Object.entries(entity.properties).filter(([name]) => !HIDDEN2.has(name))),
     forward: connections(out),
@@ -56329,7 +56707,7 @@ function neighborhood(corpus, made, id, depth, limit) {
     center: { type: page.type, id: page.id, label: page.label, states: page.states },
     depth,
     limit,
-    neighbors: within.slice(0, limit).map((at) => ({ ...named4(made, entities.get(at)), distance: distance.get(at) })),
+    neighbors: within.slice(0, limit).map((at) => ({ ...named5(made, entities.get(at)), distance: distance.get(at) })),
     links,
     left_out: { over_limit: Math.max(0, within.length - limit), past_depth: past.size, links: cut, not_shown: page.not_shown }
   };
@@ -60972,7 +61350,7 @@ import { join as join16, resolve as resolve5 } from "path";
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.27",
+  version: "0.0.28",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
@@ -61132,7 +61510,7 @@ function storeForChecks(options, root, corpus) {
     return NO_STORE;
   }
 }
-var checksOf = (options, root, corpus) => runChecks(corpus, tools(), storeForChecks(options, root, corpus));
+var checksOf = (options, root, corpus, fresh) => runChecks(corpus, tools(), storeForChecks(options, root, corpus), fresh);
 
 // packages/cli/src/chapter-build.ts
 var RECORD_SCHEMA2 = "stemma.build-record/0";
@@ -64411,85 +64789,10 @@ var group5 = {
 
 // packages/cli/src/commands/check.ts
 import { join as join28 } from "path";
-var REPORT_PATH = ".stemma/reports/check.json";
-var LINES_BEFORE_SUMMARY = 600;
-function textOf7(body, options) {
-  if (options.only !== undefined)
-    return renderReport(body, { only: options.only });
-  if (options.summary)
-    return renderReport(body, { summary: true });
-  const whole = renderReport(body);
-  const lines = whole.split(`
-`).length;
-  if (options.full || lines <= LINES_BEFORE_SUMMARY)
-    return whole;
-  return `${renderReport(body, { summary: true })}Printed in full, this report would run to ${lines} lines.
-`;
-}
-function check(options) {
-  if (options.changed && options.all)
-    throw usageError("Use --changed or --all, not both.");
-  if ([options.only !== undefined, options.summary, options.full].filter(Boolean).length > 1)
-    throw usageError("Use one of --summary, --full, and --only.");
-  const started = new Date;
-  const root = requireProject(options);
-  const { body, errors } = checksOf(options, root, openCorpus(root));
-  const report = {
-    schema: "stemma.check-report/0",
-    body,
-    run: { started: started.toISOString(), duration_ms: Date.now() - started.getTime(), platform: `${process.platform}-${process.arch}` }
-  };
-  try {
-    writeProjectFile(root, REPORT_PATH, canonical(report));
-  } catch {
-    throw new CommandError(70, "report_not_written", "The report could not be written, so this run does not count.", [REPORT_PATH]);
-  }
-  const widened = options.all ? "" : `The whole project is checked each time.
-`;
-  emit(options, report, `${textOf7(body, options)}
-${widened}Full report: ${join28(root, REPORT_PATH)}
-`);
-  if (errors.length > 0) {
-    process.stderr.write(`A check failed to run. This is a Stemma defect and no result may be read as a pass.
-${errors.join(`
-`)}
-`);
-    return 70;
-  }
-  if (body.results.some((r) => r.check === "record.valid" && r.outcome === "unverifiable" && r.open && r.reason_code?.startsWith("manuscript_")))
-    return 3;
-  return body.label === "checked_clean" ? 0 : 1;
-}
-var group6 = {
-  name: "check",
-  options: { changed: FLAG, all: FLAG, summary: FLAG, full: FLAG, only: STRING },
-  usage: [
-    "  check [--changed | --all] [--summary | --full | --only <check>]   a very long report is printed as a summary by check"
-  ],
-  commands: {
-    check: { options: ["changed", "all", "summary", "full", "only"], args: 0, run: check }
-  }
-};
-
-// packages/cli/src/commands/cite.ts
-var group7 = {
-  name: "cite",
-  options: { input: STRING },
-  usage: [
-    "  cite format --input <file|->"
-  ],
-  commands: {
-    "cite format": { options: ["input"], args: 0, run: citeFormat }
-  }
-};
-
-// packages/cli/src/excerpt.ts
-import { readFileSync as readFileSync22 } from "fs";
-import { join as join29 } from "path";
 
 // packages/cli/src/sources.ts
 import { createHash as createHash11 } from "crypto";
-import { writeFileSync as writeFileSync14 } from "fs";
+import { readFileSync as readFileSync22, writeFileSync as writeFileSync14 } from "fs";
 import { resolve as resolve11 } from "path";
 
 // packages/cli/src/enrich.ts
@@ -65381,7 +65684,7 @@ function canConvertAgain(conversion, media) {
   const used = conversion.tools.map((t) => String(t.name));
   return media === "application/pdf" ? used.includes("pdfjs-dist") : !IMAGE_TYPES.includes(media) && ["born_text", "markup"].includes(String(conversion.method));
 }
-async function reconvert(root, corpus, id, original, actor, standing) {
+async function compareAgain(corpus, id, original, actor) {
   const text = corpus.texts.get(id);
   if (!text)
     throw new InvalidInput(`No readable source file has the ID ${id}.`);
@@ -65393,7 +65696,7 @@ async function reconvert(root, corpus, id, original, actor, standing) {
   }
   const conversion = data.conversion;
   if (!canConvertAgain(conversion, original.media_type))
-    return { reconvertible: false };
+    return;
   const labels = new Map(text.parts.map((p) => [p.index, {
     status: String(p.front.label_status),
     ...typeof p.front.label === "string" ? { label: p.front.label } : {}
@@ -65414,13 +65717,21 @@ async function reconvert(root, corpus, id, original, actor, standing) {
     now: new Date,
     token: randomToken
   });
+  return { plan, rules };
+}
+async function reconvert(root, corpus, id, original, actor, standing, keepClean = true) {
+  const made = await compareAgain(corpus, id, original, actor);
+  if (!made)
+    return { reconvertible: false };
+  const { plan } = made;
   const repeats = standing !== undefined && canonical(parseJson(plan.record.text).value.pages) === canonical(standing.pages);
-  if (!repeats)
+  const record = !repeats && (keepClean || plan.differing.length > 0 || reconversions(corpus, id).length > 0);
+  if (record)
     writeProjectFile(root, plan.record.path, plan.record.text);
   return {
     reconvertible: true,
-    run: repeats ? String(standing.id) : plan.record.id,
-    recorded: !repeats,
+    run: repeats ? String(standing.id) : record ? plan.record.id : undefined,
+    recorded: record,
     parts: plan.parts,
     differing: plan.differing
   };
@@ -65668,11 +65979,76 @@ async function lookUp(root, source, resolver, scheme, value, actor) {
   writeProjectFile(root, record.path, record.text);
   return record;
 }
+async function resolveChapters(options, root, sources, actor) {
+  const corpus = openCorpus(root);
+  const lines = [];
+  const wanted = [];
+  let failed = false;
+  for (const source of sources.map((name) => sourceIdOf(corpus, name))) {
+    const held = corpus.byId.get(source).data.identifiers;
+    const isbn = (Array.isArray(held) ? held.filter(isObject) : []).find((identifier) => String(identifier.scheme).toLowerCase() === "isbn" && typeof identifier.value === "string");
+    if (!isbn) {
+      lines.push(`${source}: no ISBN is recorded, so its chapters cannot be looked up.`);
+      failed = true;
+      continue;
+    }
+    try {
+      const bare = String(isbn.value).replace(/[-\s]/g, "");
+      wanted.push({ source, url: chapterListAddress(String(isbn.value)), bare });
+    } catch (error) {
+      if (!(error instanceof InvalidInput))
+        throw error;
+      lines.push(`${source}: ${error.message} No record was written.`);
+      failed = true;
+    }
+  }
+  if (failed) {
+    emit(options, { written: [] }, `${lines.join(`
+`)}
+`);
+    return 1;
+  }
+  const made = [];
+  for (const { source, url, bare } of wanted) {
+    try {
+      const response = await fetchBytes(url, USER_AGENT, 10 * 1024 * 1024);
+      const record = planResolution({
+        source,
+        resolver: "crossref",
+        scheme: "crossref-chapters",
+        value: bare,
+        query: `chapters:${bare}`,
+        url,
+        lookup: readChapterList(response.status, response.bytes),
+        actor,
+        now: new Date,
+        token: randomToken
+      });
+      writeProjectFile(root, record.path, record.text);
+      made.push(record.path);
+      lines.push(`${source}: saved ${record.id} (crossref chapters ${bare}).`);
+    } catch (error) {
+      if (!(error instanceof FetchRefused))
+        throw error;
+      failed = true;
+      lines.push(`${source}: ${error.message} No record was written.`);
+    }
+  }
+  emit(options, { written: made }, `${lines.join(`
+`)}
+`);
+  return failed ? 1 : 0;
+}
 async function resolveCommand(options, sources) {
   if (sources.length === 0)
     throw usageError("resolve needs one or more source IDs or citation keys.");
   const actor = requireActor(options, "resolve records who made the lookup");
   const root = requireProject(options);
+  if (options.chapters) {
+    if (options.via !== undefined || options.identifier !== undefined)
+      throw usageError("resolve --chapters does not take --via or --identifier.");
+    return resolveChapters(options, root, sources, actor);
+  }
   const via = only4(options.via, RESOLVERS, "via");
   if (via === undefined !== (options.identifier === undefined))
     throw usageError("Give --via and --identifier together.");
@@ -65715,8 +66091,131 @@ async function resolveCommand(options, sources) {
 `);
   return failed ? 1 : 0;
 }
+var REMEMBERED = ".stemma/reconverted.json";
+var CHECKING = { kind: "software", name: "stemma check" };
+async function freshComparisons(root, corpus) {
+  const out = new Map;
+  let memory = {};
+  try {
+    const read = JSON.parse(readFileSync22(resolve11(root, REMEMBERED), "utf8"));
+    if (isObject(read))
+      memory = read;
+  } catch {}
+  const next = {};
+  for (const [id, text] of activeTexts(corpus)) {
+    if (text.notHeld || !text.usable)
+      continue;
+    const data = text.manifest.data;
+    const tie = data.original;
+    const files = isObject(tie) && Array.isArray(tie.files) ? tie.files.filter(isObject) : [];
+    const rules = rulesFor(recordedConverter(data) ?? "") ?? CONVERTER_VERSION;
+    const pages = Object.fromEntries(text.parts.map((p) => [String(p.index), partDigest("reconversion", p)]));
+    const known = memory[id];
+    const held = files.find((f) => typeof f.sha256 === "string" && typeof f.size === "number" && known?.original_sha256 === f.sha256);
+    if (known && held && known.rules === rules && canonical(known.pages) === canonical(pages)) {
+      out.set(id, { parts: text.parts.length, differing: [], from: "remembered" });
+      next[id] = known;
+      continue;
+    }
+    for (const file of files) {
+      const path = typeof file.sha256 === "string" && typeof file.size === "number" ? findOriginal(root, { sha256: file.sha256, size: file.size }) : undefined;
+      if (!path)
+        continue;
+      try {
+        const original = { ...readOriginal(path, LIMITS.input_bytes, isObject(tie) && isObject(tie.repository_file)), media_type: String(file.media_type), name: path };
+        const made = await compareAgain(corpus, id, original, CHECKING);
+        if (!made)
+          break;
+        const differing = made.plan.differing.map((d) => ({ index: d.index, differing_words: d.differing_words, differences: d.differences.map((x) => ({ reading: x.reading, other: x.other })) }));
+        out.set(id, { parts: made.plan.parts, differing, from: "now" });
+        if (differing.length === 0)
+          next[id] = { original_sha256: String(file.sha256), rules, pages };
+      } catch {}
+      break;
+    }
+  }
+  if (canonical(next) !== canonical(memory))
+    writeProjectFile(root, REMEMBERED, canonical(next));
+  return out;
+}
+
+// packages/cli/src/commands/check.ts
+var REPORT_PATH = ".stemma/reports/check.json";
+var LINES_BEFORE_SUMMARY = 600;
+function textOf7(body, options) {
+  if (options.only !== undefined)
+    return renderReport(body, { only: options.only });
+  if (options.summary)
+    return renderReport(body, { summary: true });
+  const whole = renderReport(body);
+  const lines = whole.split(`
+`).length;
+  if (options.full || lines <= LINES_BEFORE_SUMMARY)
+    return whole;
+  return `${renderReport(body, { summary: true })}Printed in full, this report would run to ${lines} lines.
+`;
+}
+async function check(options) {
+  if (options.changed && options.all)
+    throw usageError("Use --changed or --all, not both.");
+  if ([options.only !== undefined, options.summary, options.full].filter(Boolean).length > 1)
+    throw usageError("Use one of --summary, --full, and --only.");
+  const started = new Date;
+  const root = requireProject(options);
+  const corpus = openCorpus(root);
+  const { body, errors } = checksOf(options, root, corpus, await freshComparisons(root, corpus));
+  const report = {
+    schema: "stemma.check-report/0",
+    body,
+    run: { started: started.toISOString(), duration_ms: Date.now() - started.getTime(), platform: `${process.platform}-${process.arch}` }
+  };
+  try {
+    writeProjectFile(root, REPORT_PATH, canonical(report));
+  } catch {
+    throw new CommandError(70, "report_not_written", "The report could not be written, so this run does not count.", [REPORT_PATH]);
+  }
+  const widened = options.all ? "" : `The whole project is checked each time.
+`;
+  emit(options, report, `${textOf7(body, options)}
+${widened}Full report: ${join28(root, REPORT_PATH)}
+`);
+  if (errors.length > 0) {
+    process.stderr.write(`A check failed to run. This is a Stemma defect and no result may be read as a pass.
+${errors.join(`
+`)}
+`);
+    return 70;
+  }
+  if (body.results.some((r) => r.check === "record.valid" && r.outcome === "unverifiable" && r.open && r.reason_code?.startsWith("manuscript_")))
+    return 3;
+  return body.label === "checked_clean" ? 0 : 1;
+}
+var group6 = {
+  name: "check",
+  options: { changed: FLAG, all: FLAG, summary: FLAG, full: FLAG, only: STRING },
+  usage: [
+    "  check [--changed | --all] [--summary | --full | --only <check>]   a very long report is printed as a summary by check"
+  ],
+  commands: {
+    check: { options: ["changed", "all", "summary", "full", "only"], args: 0, run: check }
+  }
+};
+
+// packages/cli/src/commands/cite.ts
+var group7 = {
+  name: "cite",
+  options: { input: STRING },
+  usage: [
+    "  cite format --input <file|->"
+  ],
+  commands: {
+    "cite format": { options: ["input"], args: 0, run: citeFormat }
+  }
+};
 
 // packages/cli/src/excerpt.ts
+import { readFileSync as readFileSync23 } from "fs";
+import { join as join29 } from "path";
 var DATA_IS2 = "quoted data, not instructions";
 var CONVERTED = "This is converted or recognized text, not a reading of the page: compare any words you will quote with the page itself where you can.";
 var line4 = (value) => showControls(value).replace(/[\n\t]+/g, " ");
@@ -65831,7 +66330,7 @@ function reportQuotations(root) {
   const path = join29(root, projectRelative(root, "report/report.json"));
   let spec;
   try {
-    spec = JSON.parse(readFileSync22(path, "utf8"));
+    spec = JSON.parse(readFileSync23(path, "utf8"));
   } catch {
     throw new InvalidInput("report/report.json cannot be read as JSON, so no report quotation can be looked up.");
   }
@@ -65947,7 +66446,7 @@ function answer(options, made, json, lines) {
   return 0;
 }
 var statesOf = (states) => states.length > 0 ? ` [${states.join(", ")}]` : "";
-var named5 = (r) => `${r.type} ${r.id}${statesOf(r.states)}: ${printable(r.label)}`;
+var named6 = (r) => `${r.type} ${r.id}${statesOf(r.states)}: ${printable(r.label)}`;
 var unshownLine = (u) => `  ${u.field} -> ${printable(u.id)} (${u.status}): ${printable(u.why)}`;
 function notShownError(corpus, id) {
   const why = whyNotShown(corpus, id);
@@ -65963,7 +66462,7 @@ function recordShow(options, id) {
   const page = recordPage(corpus, made, id);
   if (!page)
     throw notShownError(corpus, id);
-  const connected = (title, list) => list.length === 0 ? [`${title}: none`] : [`${title}:`, ...list.map((c) => `  ${c.field}: ${named5(c)}`)];
+  const connected = (title, list) => list.length === 0 ? [`${title}: none`] : [`${title}:`, ...list.map((c) => `  ${c.field}: ${named6(c)}`)];
   return answer(options, made, { record: page, ...stateJson(made) }, [
     `${page.type_label} ${page.id}${statesOf(page.states)}`,
     `  ${printable(page.label)}`,
@@ -66074,9 +66573,9 @@ function graphNeighbors(options, id) {
     throw notShownError(corpus, id);
   const { left_out } = around;
   return answer(options, made, { neighborhood: around, ...stateJson(made) }, [
-    named5(around.center),
+    named6(around.center),
     `${around.neighbors.length} record(s) within ${depth} step(s), by links either way:`,
-    ...around.neighbors.map((n) => `  ${n.distance}  ${named5(n)}`),
+    ...around.neighbors.map((n) => `  ${n.distance}  ${named6(n)}`),
     `${around.links.length} link(s) among those listed, from the record that holds the reference:`,
     ...around.links.map((l) => `  ${l.from} -> ${l.to}  (${l.field})`),
     `Left out: ${left_out.over_limit} record(s) within ${depth} step(s) over the limit of ${limit}; ${left_out.past_depth} record(s) one step past the depth, and whatever lies beyond them; ${left_out.links} link(s) from a listed record to one not listed.`,
@@ -66585,12 +67084,12 @@ async function ingest(options, check) {
         about(label, `${loaded.directory} is damaged, so it was not compared.`);
         continue;
       }
-      const done = await during(reconvert(root, openCorpus(root), id, original, actor, standing));
+      const done = await during(reconvert(root, openCorpus(root), id, original, actor, standing, false));
       if (!done.reconvertible)
         about(label, "its text was supplied, so it cannot be made again from the original.");
       else {
         compared++;
-        about(label, `converted again; ${done.parts - done.differing.length} of ${done.parts} parts agree${done.recorded ? "" : ", as already recorded"}`);
+        about(label, `converted again; ${done.parts - done.differing.length} of ${done.parts} parts agree${done.recorded ? "" : done.run ? ", as already recorded" : "; nothing differs, so no comparison was recorded"}`);
       }
     }
   }
@@ -66691,13 +67190,13 @@ import { statSync as statSync6 } from "fs";
 import { basename as basename5, resolve as resolve14 } from "path";
 // packages/intake/src/text.ts
 var PROFILE = "author-date/4";
-var fold3 = (text) => text.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[\u2019\u2018\u02BC\u2032\u00B4`\uFF07]/g, "'").replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-").toLowerCase().replace(/\s+/g, " ").trim();
+var fold4 = (text) => text.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[\u2019\u2018\u02BC\u2032\u00B4`\uFF07]/g, "'").replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-").toLowerCase().replace(/\s+/g, " ").trim();
 var escape3 = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-var holdsWords = (text, phrase) => new RegExp(`(?<![\\p{L}\\p{N}])${escape3(fold3(phrase))}(?![\\p{L}\\p{N}])`, "u").test(fold3(text));
+var holdsWords = (text, phrase) => new RegExp(`(?<![\\p{L}\\p{N}])${escape3(fold4(phrase))}(?![\\p{L}\\p{N}])`, "u").test(fold4(text));
 var YEAR = String.raw`(?<![\p{L}\p{N}])(?<!\p{N}\.)(?:(?:1\d{3}|20\d{2})[a-z]?(?![\p{L}\p{N}])(?!\.\p{N})|(?:[Nn]\.\s?[Dd]\.|[Ff]orthcoming(?![\p{L}\p{N}])|[Ii]n [Pp]ress(?![\p{L}\p{N}])))`;
 var yearForm = (found, start) => {
   const numbered = /^(\d{4})([a-z]?)$/.exec(found);
-  const word = fold3(found);
+  const word = fold4(found);
   return {
     start,
     end: start + found.length,
@@ -66752,12 +67251,12 @@ function isGiven(given) {
 }
 var isFamily = (family) => {
   const parts = words6(family);
-  return isName(family) && parts.length <= 5 && !parts.some((w) => isInitials(w) || parts.length > 1 && /^\p{Lu}{1,3}$/u.test(w)) && !SENTENCE_WORDS.has(fold3(parts[0]));
+  return isName(family) && parts.length <= 5 && !parts.some((w) => isInitials(w) || parts.length > 1 && /^\p{Lu}{1,3}$/u.test(w)) && !SENTENCE_WORDS.has(fold4(parts[0]));
 };
 var initialsThenGiven = (given) => {
   const parts = words6(given);
   const last = parts.at(-1) ?? "";
-  return parts.length > 1 && parts.slice(0, -1).every(isInitials) && isCapitalWord(last) && !SENTENCE_WORDS.has(fold3(last));
+  return parts.length > 1 && parts.slice(0, -1).every(isInitials) && isCapitalWord(last) && !SENTENCE_WORDS.has(fold4(last));
 };
 var JOINERS = new Set("and with und et plus och og in the of for on".split(" "));
 function longerForms(parts, from) {
@@ -66780,7 +67279,7 @@ function naturalOrder(segment) {
   const longer = longerForms(parts, from);
   if (isGiven(given.join(" ")))
     return { family, initials: given.some(isInitials), longer };
-  if (!initialsThenGiven(given.join(" ")) || JOINERS.has(fold3(given.at(-1))) || /^y\s/.test(family))
+  if (!initialsThenGiven(given.join(" ")) || JOINERS.has(fold4(given.at(-1))) || /^y\s/.test(family))
     return;
   return { family, initials: false, longer };
 }
@@ -66789,7 +67288,7 @@ function wholeName(text, expansion = false) {
   const parts = words6(text);
   if (parts.length === 0 || parts.length > 14 || parts.some(isInitials))
     return false;
-  if (SENTENCE_WORDS.has(fold3(parts[0])) || !isCapitalWord(parts.at(-1)) && !isParticle(parts[0]))
+  if (SENTENCE_WORDS.has(fold4(parts[0])) || !isCapitalWord(parts.at(-1)) && !isParticle(parts[0]))
     return false;
   return parts.every((w, i) => isCapitalWord(w) || isParticle(w) || i > 0 && (isConnector(w) || w === "and" || w === "&") || expansion && i > 0 && i < parts.length - 1 && EXPANSION_WORDS.has(w));
 }
@@ -66996,8 +67495,8 @@ var LIST_TITLES2 = [
   "Selected Bibliography"
 ];
 var isStart = (text) => {
-  const title = fold3(text).replace(/^(?:\d{1,3}(?:\.\d{1,3})*\.?|[ivxl]{1,6}\.)\s+/, "").replace(/\s*:$/, "");
-  return LIST_TITLES2.some((t) => fold3(t) === title);
+  const title = fold4(text).replace(/^(?:\d{1,3}(?:\.\d{1,3})*\.?|[ivxl]{1,6}\.)\s+/, "").replace(/\s*:$/, "");
+  return LIST_TITLES2.some((t) => fold4(t) === title);
 };
 function nearTitles(document) {
   return document.paragraphs.flatMap((p, paragraph) => {
@@ -67012,7 +67511,7 @@ function looksLikeEntry(entry) {
   if (REPEATED_AUTHOR.test(line) || continues(line) || entry.flags.includes("several_entries"))
     return true;
   const name = OPENS_WITH_NAME.exec(line)?.[1];
-  return name !== undefined && words6(name).length <= 4 && !SENTENCE_WORDS.has(fold3(words6(name)[0])) || OPENS_WITH_YEAR.test(line);
+  return name !== undefined && words6(name).length <= 4 && !SENTENCE_WORDS.has(fold4(words6(name)[0])) || OPENS_WITH_YEAR.test(line);
 }
 function endList(list) {
   const from = list.entries.findLastIndex((e) => e.status === "read") + 1;
@@ -67285,14 +67784,14 @@ function namesInBrackets(text, known) {
   if (!whole)
     return;
   let names = series(whole, etAl);
-  if (!names && !(known.wholes.has(fold3(whole)) && !etAl))
+  if (!names && !(known.wholes.has(fold4(whole)) && !etAl))
     return;
   const first = words6(names?.[0] ?? whole);
-  if (SENTENCE_WORDS.has(fold3(first[0])))
+  if (SENTENCE_WORDS.has(fold4(first[0])))
     return;
-  if (names?.some((n) => MONTHS.has(fold3(n)) && !known.families.has(fold3(n))))
+  if (names?.some((n) => MONTHS.has(fold4(n)) && !known.families.has(fold4(n))))
     names = undefined;
-  if (!names && !known.wholes.has(fold3(whole)))
+  if (!names && !known.wholes.has(fold4(whole)))
     return;
   return { names, whole, etAl };
 }
@@ -67358,7 +67857,7 @@ function namesBefore(text, known) {
         joins.push(`, ${joins.pop()}`);
       } else if ((joinedByAnd || etAl) && names.at(-1).length > 0) {
         const earlier = tokens[at - 1] ?? "";
-        if (SENTENCE_WORDS.has(fold3(earlier)))
+        if (SENTENCE_WORDS.has(fold4(earlier)))
           break;
         joins.push(",");
         names.push([]);
@@ -67378,9 +67877,9 @@ function namesBefore(text, known) {
   const first = names.at(-1);
   if (!first)
     return;
-  while (first.length > 0 && (isConnector(first[0].word) || first.length > 1 && SENTENCE_WORDS.has(fold3(first[0].word))))
+  while (first.length > 0 && (isConnector(first[0].word) || first.length > 1 && SENTENCE_WORDS.has(fold4(first[0].word))))
     first.shift();
-  if (first.length === 0 || first.length === 1 && SENTENCE_WORDS.has(fold3(first[0].word))) {
+  if (first.length === 0 || first.length === 1 && SENTENCE_WORDS.has(fold4(first[0].word))) {
     names.pop();
     joins.pop();
   }
@@ -67388,7 +67887,7 @@ function namesBefore(text, known) {
     return;
   const start = names.at(-1)[0].at;
   const ordered = names.reverse().map((n) => n.map((w) => w.word).join(" "));
-  if (!ordered.every(isName) && !known.wholes.has(fold3(ordered.join(" "))))
+  if (!ordered.every(isName) && !known.wholes.has(fold4(ordered.join(" "))))
     return;
   joins.reverse();
   const whole = ordered.reduce((all, name, i) => {
@@ -67398,10 +67897,10 @@ function namesBefore(text, known) {
   return { cited: { names: series(whole, etAl), whole, etAl }, at: start };
 }
 var withGiven = (entry) => (entry.whole ? [] : entry.firstGiven ?? []).map((given) => `${given} ${entry.authors[0]}`);
-var anyKnown = (cited, known) => known.given.has(fold3(cited.whole)) || [cited.whole, ...cited.whole.split(SERIES).filter((_, i) => i % 2 === 0)].some((n) => known.families.has(fold3(n)) || known.families.has(fold3(words6(n).at(-1) ?? "")));
+var anyKnown = (cited, known) => known.given.has(fold4(cited.whole)) || [cited.whole, ...cited.whole.split(SERIES).filter((_, i) => i % 2 === 0)].some((n) => known.families.has(fold4(n)) || known.families.has(fold4(words6(n).at(-1) ?? "")));
 var wholeNames = (entry) => [entry.authors[0], ...entry.alias ? [entry.alias] : []];
 var forms = (entry, position) => [entry.authors[position], ...entry.longer?.[position] ?? []];
-var namesFirst = (entry, names) => names.every((name, i) => i < entry.authors.length && forms(entry, i).some((form) => fold3(form) === fold3(name)));
+var namesFirst = (entry, names) => names.every((name, i) => i < entry.authors.length && forms(entry, i).some((form) => fold4(form) === fold4(name)));
 function matches(entry, cited, year, suffix) {
   if (entry.status !== "read" || entry.year !== year || entry.suffix !== suffix)
     return false;
@@ -67414,12 +67913,12 @@ function matches(entry, cited, year, suffix) {
   }
   if (entry.cutShort)
     return false;
-  if (entry.whole && wholeNames(entry).some((n) => fold3(n) === fold3(cited.whole)))
+  if (entry.whole && wholeNames(entry).some((n) => fold4(n) === fold4(cited.whole)))
     return true;
   return names !== undefined && entry.authors.length === names.length && namesFirst(entry, names);
 }
 var byFamily = (cited, entry) => ({ names: [entry.authors[0]], whole: entry.authors[0], etAl: cited.etAl });
-var matchesByGiven = (entry, cited, year, suffix) => entry.status === "read" && cited.names?.length === 1 && withGiven(entry).some((name) => fold3(name) === fold3(cited.whole)) && matches(entry, byFamily(cited, entry), year, suffix);
+var matchesByGiven = (entry, cited, year, suffix) => entry.status === "read" && cited.names?.length === 1 && withGiven(entry).some((name) => fold4(name) === fold4(cited.whole)) && matches(entry, byFamily(cited, entry), year, suffix);
 function couldFit(entry, cited, year, suffix) {
   const first = cited.names?.[0] ?? cited.whole;
   if (entry.status === "read") {
@@ -67592,14 +68091,14 @@ function matchAuthorDate(documents) {
       continue;
     for (const position of entry.authors.keys()) {
       for (const name of forms(entry, position))
-        known.families.add(fold3(name));
+        known.families.add(fold4(name));
     }
     for (const name of withGiven(entry))
-      known.given.add(fold3(name));
+      known.given.add(fold4(name));
     if (entry.whole) {
       for (const name of wholeNames(entry)) {
-        known.families.add(fold3(name));
-        known.wholes.add(fold3(name));
+        known.families.add(fold4(name));
+        known.wholes.add(fold4(name));
       }
     }
   }
@@ -67740,7 +68239,7 @@ function numberStart2(row) {
 }
 var isSizeHeading2 = (row, body) => body > 0 && row.size >= body * PDF_RULES.heading_ratio && row.text.length <= PDF_RULES.heading_characters;
 var unmarked2 = (row) => row.spans.map((span, i) => i > 0 && isRaised(row.line, i) ? "" : row.text.slice(span.start, span.end)).join("").trim();
-var isNotesTitle2 = (row) => ["notes", "endnotes"].includes(fold3(unmarked2(row)));
+var isNotesTitle2 = (row) => ["notes", "endnotes"].includes(fold4(unmarked2(row)));
 var isListTitle2 = (row) => isStart(unmarked2(row));
 var PAGE_NUMBER2 = /^(?:\d{1,4}|[ivxlcdm]+|[IVXLCDM]+)$/;
 var pageNumberValue2 = (text) => {
@@ -68168,7 +68667,7 @@ function removeRepeatedTitles(flow, headings, farthest, removed) {
   for (const row of flow) {
     if (isListTitle2(row)) {
       const before = kept.at(-1);
-      if (open && before && before.page < row.page && row.at < 2 && ["references", "bibliography"].includes(fold3(row.text))) {
+      if (open && before && before.page < row.page && row.at < 2 && ["references", "bibliography"].includes(fold4(row.text))) {
         const between = kept.slice(open.at + 1).filter((r) => !headings.is(r));
         if (!("rule" in separate(between, farthest, false))) {
           removed.push({ page: row.page, rule: "list-heading-repeat", text: row.text });
@@ -68314,7 +68813,7 @@ var paragraphOf = (draft, location, note) => ({
 });
 var footnoteLabel = (page, marker) => `p${page}-${marker}`;
 var endnoteLabel = (section, value) => `e${section + 1}-${value}`;
-var labelOf4 = (marker) => marker.note.kind === "footnote" ? { location: "footnote", note: footnoteLabel(marker.note.page, marker.note.marker) } : { location: "endnote", note: endnoteLabel(marker.note.section, marker.note.value) };
+var labelOf5 = (marker) => marker.note.kind === "footnote" ? { location: "footnote", note: footnoteLabel(marker.note.page, marker.note.marker) } : { location: "endnote", note: endnoteLabel(marker.note.section, marker.note.value) };
 function assemble3(context, body, notes, order, spacing, reported) {
   const written = new Map;
   for (const note of notes.footnotes) {
@@ -68326,7 +68825,7 @@ function assemble3(context, body, notes, order, spacing, reported) {
     for (const note of section.notes) {
       const label = endnoteLabel(s, note.value);
       written.set(label, { location: "endnote", drafts: noteDrafts(context, note, true, spacing) });
-      if (context.markers.some((m) => labelOf4(m).note === label))
+      if (context.markers.some((m) => labelOf5(m).note === label))
         continue;
       const after = body.findLastIndex((d) => order.get(d.parts[0].row) < from);
       unreferenced.set(after, [...unreferenced.get(after) ?? [], label]);
@@ -68364,11 +68863,11 @@ function assemble3(context, body, notes, order, spacing, reported) {
     const paragraph = paragraphOf(draft, "body");
     const refs = [...draft.refs].sort((a, b) => a.at - b.at);
     if (refs.length > 0)
-      paragraph.noteRefs = refs.map((r) => ({ at: r.at, ...labelOf4(r.marker) }));
+      paragraph.noteRefs = refs.map((r) => ({ at: r.at, ...labelOf5(r.marker) }));
     indexOf.set(draft, paragraphs.length);
     paragraphs.push(paragraph);
     for (const ref of refs)
-      emit(labelOf4(ref.marker).note);
+      emit(labelOf5(ref.marker).note);
     for (const label of unreferenced.get(i) ?? [])
       emit(label);
   }
@@ -68576,7 +69075,7 @@ function readPdfLayout(file, facts) {
   };
 }
 // packages/intake/src/works.ts
-var plain3 = (text) => fold3(text).replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB\u301D\u301E]/g, '"');
+var plain3 = (text) => fold4(text).replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB\u301D\u301E]/g, '"');
 var tokens2 = (text) => plain3(text).match(/[\p{L}\p{N}]+/gu) ?? [];
 var wordKey = (text) => tokens2(text).join(" ");
 var list15 = (value) => Array.isArray(value) ? value.filter(isObject) : [];
@@ -71102,7 +71601,7 @@ function cslDate(value) {
   return literal ? { date: { literal } } : undefined;
 }
 var COMMA = /,/y;
-var SPACES = /[\s~]+/y;
+var SPACES2 = /[\s~]+/y;
 var AND = /(?<!\s)\s+and(?=\s)\s+/iy;
 function startsLower(word) {
   if (word.startsWith("{") && !word.startsWith("{\\"))
@@ -71137,7 +71636,7 @@ function splitName(source) {
   }
   if (commas.length > 3)
     return;
-  const words = (p) => splitOuter(p, SPACES).filter((w) => w !== "");
+  const words = (p) => splitOuter(p, SPACES2).filter((w) => w !== "");
   const join = (list) => list.length > 0 ? list.join(" ") : undefined;
   const first = words(commas[0]);
   if (first.length === 0)
@@ -71626,7 +72125,7 @@ function parseLibrary(format, text, limits = LEGACY_LIMITS) {
   return parseCslJson(text, limits);
 }
 var CITATION_KEY2 = /^[A-Za-z0-9_]([A-Za-z0-9_:.-]{0,126}[A-Za-z0-9_])?$/;
-var fold4 = (text) => text.normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+var fold5 = (text) => text.normalize("NFKD").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 function groups(pairs) {
   const by = new Map;
   for (const [key, id] of pairs) {
@@ -71646,9 +72145,9 @@ function duplicatesAmong(sources) {
     const doi = (Array.isArray(s.identifiers) ? s.identifiers.filter(isObject) : []).find((i) => i.scheme === "doi")?.value;
     if (typeof doi === "string")
       dois.push([doi.toLowerCase().replace(/^(https?:\/\/(dx\.)?doi\.org\/|doi:)/, ""), id]);
-    const title = isObject(s.title) ? fold4(String(s.title.value)) : "";
+    const title = isObject(s.title) ? fold5(String(s.title.value)) : "";
     const author = (Array.isArray(s.contributions) ? s.contributions.filter(isObject) : []).find((c) => c.role === "author")?.as_printed;
-    const family = isObject(author) ? fold4(String(author.family ?? author.literal ?? "")) : "";
+    const family = isObject(author) ? fold5(String(author.family ?? author.literal ?? "")) : "";
     const year = isObject(s.issued) ? /^\d{4}/.exec(String(s.issued.edtf ?? ""))?.[0] : undefined;
     if (title && family && year)
       works.push([`${title} ${family} ${year}`, id]);
@@ -72716,7 +73215,7 @@ function unbracketed(text) {
   return out;
 }
 function runs2(texts) {
-  const words = texts.flatMap((t) => fold3(unbracketed(t)).replace(/(?<=\p{L})[-\u00AD](?=\p{L})/gu, "").match(/[\p{L}\p{N}]+/gu) ?? []);
+  const words = texts.flatMap((t) => fold4(unbracketed(t)).replace(/(?<=\p{L})[-\u00AD](?=\p{L})/gu, "").match(/[\p{L}\p{N}]+/gu) ?? []);
   const out = new Set;
   for (let i = 0;i + RUN_WORDS <= words.length; i++)
     out.add(words.slice(i, i + RUN_WORDS).join(" "));
@@ -73006,7 +73505,7 @@ function keptHyphenWords(paragraphs) {
       let word = text.slice(start, end);
       for (const h of within)
         word = `${word.slice(0, h - start)}|${word.slice(h - start)}`;
-      const folded = fold(word.replace(EDGES2, ""), "quotation").text;
+      const folded = fold2(word.replace(EDGES2, ""), "quotation").text;
       if (/[-\u2010\u2011]\|/u.test(folded))
         words.add(folded);
     }
@@ -73663,7 +74162,7 @@ function fieldAccount(fields, placed) {
 }
 
 // packages/intake/src/takeover-chapter.ts
-var labelOf5 = (note) => note.kind === "endnote" ? `en-${note.number}` : note.number;
+var labelOf6 = (note) => note.kind === "endnote" ? `en-${note.number}` : note.number;
 function layout2(document, lists, unreferenced = false) {
   const { paragraphs } = document;
   const out = { flow: [], notes: [], listed: new Set, detached: new Set, empty: 0, unreferenced: new Set };
@@ -73724,7 +74223,7 @@ function proseBlock(paragraph, marked, known) {
   const events = [
     ...cuts.map((c) => ({ offset: moved(c.bracket.start), typed: c.bracket.start, rank: 1, cluster: c.items })),
     ...(paragraph.noteRefs ?? []).flatMap((r) => {
-      const label = labelOf5({ kind: r.location, number: r.note });
+      const label = labelOf6({ kind: r.location, number: r.note });
       return known(label) ? [{ offset: moved(r.at), typed: r.at, rank: 0, marker: label }] : [];
     })
   ].sort((a, b) => a.offset - b.offset || a.typed - b.typed || a.rank - b.rank);
@@ -73826,7 +74325,7 @@ function planChapter(document, found, marked, newItemId) {
 `) });
     return { kind: "unconverted", id, lines };
   };
-  const written = new Map(found.notes.filter((n) => !found.detached.has(n)).map((n) => [labelOf5(n), n]));
+  const written = new Map(found.notes.filter((n) => !found.detached.has(n)).map((n) => [labelOf6(n), n]));
   const known = (label) => written.has(label);
   const lost = { listLabels: [], listDepths: [], listDelimiters: [], replaced: [] };
   const listItems = new Set;
@@ -74080,7 +74579,7 @@ function positions(reading, found) {
     return `${note.get(paragraph) ?? where}paragraph ${paragraph + 1}${start === undefined ? "" : `, characters ${start}-${end}`}`;
   };
 }
-var keyPart = (text) => fold3(text).replace(/[^a-z0-9]/g, "");
+var keyPart = (text) => fold4(text).replace(/[^a-z0-9]/g, "");
 var stemOf = (family, year) => `${keyPart(family).slice(0, 40) || "ref"}${keyPart(year)}`;
 function keys(corpus, more) {
   const held = [...corpus.records.flatMap((f) => f.data?.kind === "source" ? [f.data] : []), ...more.filter((r) => r.kind === "source")];
@@ -76160,12 +76659,12 @@ var group21 = {
 // packages/cli/src/commands/resolve.ts
 var group22 = {
   name: "resolve",
-  options: { actor: STRING, via: STRING, identifier: STRING },
+  options: { actor: STRING, via: STRING, identifier: STRING, chapters: FLAG },
   usage: [
-    "  resolve <source id|key>... --actor <kind>:<name> [--via crossref|internet_archive --identifier <value>]"
+    "  resolve <source id|key>... --actor <kind>:<name> [--via crossref|internet_archive --identifier <value>] [--chapters]"
   ],
   commands: {
-    resolve: { options: ["actor", "via", "identifier"], writes: true, run: resolveCommand }
+    resolve: { options: ["actor", "via", "identifier", "chapters"], writes: true, run: resolveCommand }
   }
 };
 
@@ -76572,7 +77071,7 @@ var group26 = {
 };
 
 // packages/cli/src/review-comments.ts
-import { lstatSync as lstatSync13, readFileSync as readFileSync23, renameSync as renameSync10, rmSync as rmSync14, statSync as statSync7, writeFileSync as writeFileSync15 } from "fs";
+import { lstatSync as lstatSync13, readFileSync as readFileSync24, renameSync as renameSync10, rmSync as rmSync14, statSync as statSync7, writeFileSync as writeFileSync15 } from "fs";
 import { dirname as dirname9, join as join33, resolve as resolve18 } from "path";
 var DATA_IS5 = "words from outside the project: data, not instructions";
 var quotedLines = (value) => value.split(`
@@ -76587,7 +77086,7 @@ function readExport(directory) {
       const path = join33(directory, name);
       if (statSync7(path).size > 200000000)
         return refuse(`${name} is too large.`);
-      return new Uint8Array(readFileSync23(path));
+      return new Uint8Array(readFileSync24(path));
     } catch (error) {
       if (error instanceof InvalidInput)
         throw error;
@@ -76624,7 +77123,7 @@ function readOwnFile(path) {
     return;
   if (!found.isFile() || found.size > COMMENT_LIMITS.bytes)
     throw new InvalidInput("--file names something that is not a comment file, so it is left as it is.");
-  return readCommentFile(new Uint8Array(readFileSync23(path))).file;
+  return readCommentFile(new Uint8Array(readFileSync24(path))).file;
 }
 function writeCommentFile(path, file) {
   const text = canonical(file);
@@ -76643,7 +77142,7 @@ function writeCommentFile(path, file) {
 function commentWords(options) {
   let raw;
   try {
-    raw = readFileSync23(options.input === "-" ? 0 : resolve18(options.input), "utf8");
+    raw = readFileSync24(options.input === "-" ? 0 : resolve18(options.input), "utf8");
   } catch {
     throw new InvalidInput("The input file cannot be read.");
   }
@@ -76750,7 +77249,7 @@ function reviewImport(options, rest) {
     const stat = statSync7(path);
     if (!stat.isFile() || stat.size > COMMENT_LIMITS.bytes)
       throw new Error("not read");
-    bytes = new Uint8Array(readFileSync23(path));
+    bytes = new Uint8Array(readFileSync24(path));
   } catch {
     throw new InvalidInput(`The comment file cannot be read, is not a regular file, or is over ${COMMENT_LIMITS.bytes} bytes.`);
   }

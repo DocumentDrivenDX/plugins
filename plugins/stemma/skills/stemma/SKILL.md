@@ -563,7 +563,7 @@ address without that part, as the refusal says; do not disguise it to get it in.
 | `passage capture --source <id\|key> --row <label> [--table <words>]` | Copy one table row, whole, by the words of its first cell, only where one row fits |
 | `passage capture --input <file\|-> [--save]` | Many at once from JSON lines, `{"source", "words"}` or `{"source", "row", "table"?}`: captures each that stands in exactly one place as given, lists the rest with what was found; without `--save` it only shows what it would capture |
 | `passage link [--actor <kind>:<name>]` | Once cited sources' text is held: for every chapter citation with a quotation, find the words in the cited source, copy them into a passage and name it in the citation record, only where all of its source files could be searched and they stand in one place that fits the cited page. Lists every other citation with why. Safe to run again (see The chapters in the browser) |
-| `resolve <source id\|key> [--via crossref\|internet_archive --identifier <value>]` | Make and save a catalogue lookup (uses the network) |
+| `resolve <source id\|key> [--via crossref\|internet_archive --identifier <value>] [--chapters]` | Make and save a catalogue lookup (uses the network). `--chapters` saves the book's chapter list from its ISBN; checks read the saved list |
 | `cite format --input <absolute file>` | Format notes and a bibliography in Chicago notes-and-bibliography style (18th edition, citeproc-js) from source records: `{"notes": [[{"key": "…", "locator": "…"}], …]}` |
 | `build report [<dir>] [--check] [--pdf]` | Build a report from `<dir>/report.json` (its manuscript file and quotation list) and the passage and source records: Markdown, Typst, a verification table, the evidence ledger, and with `--pdf` a PDF typeset by the pinned Typst, fetched once into the data directory and checked against its digest. `--check` writes nothing and exits 1 if the files are stale. Where a quoted work's text is not held, quotations come from their passage records: pass on how many were not compared with source text, and never call those checked |
 | `build draft` / `build camera-ready` `[--tiff-converter <program>] [--eps-converter <program>]` | Typeset the chapter files to `build/<mode>/book.pdf` with its report (`report.txt`, `report.json`) and build record (`build.json`). A draft is marked on every page; camera-ready has no mark. Both are written whatever the findings. Fetches the pinned Typst once. Read Building chapter files first |
@@ -1418,7 +1418,9 @@ version, a section or standard number, or another identifier ("version 16",
 "§ 4.2", "RFC 9110", "8.4.12", or "Name 16" where the cited source's record or
 captured version writes those two together). The report lists each one with the
 rule; where one is really a figure, check it by hand and say so. Never reword a
-figure so that it reads as an identifier. A web page's details are compared with
+figure so that it reads as an identifier. A citation's own page pin, such as the
+236 in `(Author 2024b, 236)`, is a locator, not a figure. The same number
+elsewhere in the sentence is still looked for. A web page's details are compared with
 its own headings and text, not its menus or the site's HTML title; a record
 title that only the HTML title shows is coverage.
 

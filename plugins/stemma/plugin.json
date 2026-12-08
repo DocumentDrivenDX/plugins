@@ -1,6 +1,6 @@
 {
   "name": "stemma",
-  "version": "0.0.27",
+  "version": "0.0.28",
   "description": "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   "author": {
     "name": "DocumentDrivenDX",
@@ -8,5 +8,11 @@
   },
   "homepage": "https://github.com/DocumentDrivenDX/stemma",
   "repository": "https://github.com/DocumentDrivenDX/stemma",
-  "displayName": "Stemma"
+  "displayName": "Stemma",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Start a new Stemma research report project",
+    "Check citations and quotations in this manuscript",
+    "Capture a new source and add it to the project ledger"
+  ]
 }

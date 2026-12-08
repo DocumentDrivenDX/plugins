@@ -120933,6 +120933,60 @@ function untraceableVersion(version, basis, address) {
   return read?.version !== version || read.version_basis !== basis;
 }
 
+// packages/records/src/verbatim.ts
+var SPACE = /\p{White_Space}/u;
+var SPACES = /^\p{White_Space}+|\p{White_Space}+$/gu;
+var MARK = /\p{M}/u;
+function fold(original) {
+  const out = [];
+  const from = [];
+  const to = [];
+  const first = [];
+  const push = (text, start, end) => {
+    for (let k = 0;k < text.length; k++) {
+      out.push(text[k]);
+      from.push(start);
+      to.push(end);
+      first.push(k === 0);
+    }
+  };
+  for (let i = 0;i < original.length; ) {
+    if (SPACE.test(original[i])) {
+      let end = i + 1;
+      while (end < original.length && SPACE.test(original[end]))
+        end++;
+      push(" ", i, end);
+      i = end;
+      continue;
+    }
+    let end = i + String.fromCodePoint(original.codePointAt(i)).length;
+    while (end < original.length) {
+      const next = String.fromCodePoint(original.codePointAt(end));
+      if (!MARK.test(next))
+        break;
+      end += next.length;
+    }
+    push(original.slice(i, end).normalize("NFC"), i, end);
+    i = end;
+  }
+  return { text: out.join(""), from, to, first };
+}
+function findVerbatim(text, words) {
+  const exact = text.indexOf(words);
+  if (exact !== -1 && words !== "")
+    return { start: exact, end: exact + words.length };
+  const sought = fold(words.replace(SPACES, "")).text;
+  if (sought === "")
+    return;
+  const hay = fold(text);
+  for (let at = hay.text.indexOf(sought);at !== -1; at = hay.text.indexOf(sought, at + 1)) {
+    const after = at + sought.length;
+    if (hay.first[at] && (after === hay.text.length || hay.first[after]))
+      return { start: hay.from[at], end: hay.to[after - 1] };
+  }
+  return;
+}
+
 // packages/records/src/repository.ts
 var isRepositoryAddress = (value) => isLocationAddress(value) && !/[?#\s]/.test(value);
 var isRepositoryPath = (value) => value.length <= 1000 && !/[\u0000-\u001f\u007f\\]/.test(value) && value.split("/").every((step) => step !== "" && step !== "." && step !== "..");
@@ -126871,7 +126925,7 @@ function supportVerdictProblems(record, passageText) {
   if (typeof record.quoted === "string") {
     if (record.quoted.trim() === "")
       out.push({ code: "empty_value", field: "/quoted" });
-    else if (typeof passageText === "string" && !passageText.includes(record.quoted)) {
+    else if (typeof passageText === "string" && !findVerbatim(passageText, record.quoted)) {
       out.push({ code: "support_quote_not_in_passage", field: "/quoted" });
     }
   }
@@ -128020,6 +128074,8 @@ var TEMPLATES = {
   "quote.page:place_unknown": explain("Where the quoted words lie could not be compared with the locator: that part of the text has no such page label, chapter, section or paragraph.", PAGE_WHY, ["Establish the page labels (`source pages`, `source label`) from what shows them, or cite a locator the source's text has."], ["relabel"]),
   "quote.page:check_error": CHECK_FAILED,
   "locator.extent:outside_extent": explain("A citation's locator is outside the extent recorded for the work.", LOCATOR_WHY, ["Check the locator against the work and correct it. If the recorded extent is wrong, correct the source record."], ["repoint"]),
+  "locator.extent:crosses_chapter": explain("A cited page range runs across more than one chapter of the book.", LOCATOR_WHY, ["Check the page range against the book's chapters and cite the chapter the words come from, or cite each chapter's pages on its own."], ["repoint"]),
+  "locator.extent:wrong_chapter": explain("A citation's pages fall in a different chapter of the same book.", LOCATOR_WHY, ["Check the page range against that chapter and correct the citation, or cite the chapter the pages belong to."], ["repoint"]),
   "locator.extent:outside_page_map": explain("A cited page, chapter or paragraph is outside those in your source files.", LOCATOR_WHY, ["Check the number against the source and correct it. If it is right, your source file holds only part of the work or leaves that page without a label."], ["repoint", "capture_source"]),
   "locator.extent:section_not_found": explain("A citation names a section, or a paragraph within one, that is not among the headings and paragraphs in your source files.", LOCATOR_WHY, ["Find the words with `passage find`, capture them, and cite the passage, so that the section and paragraph are copied. If the locator is right, your source file may hold only part of the work."], ["repoint", "capture_passage"]),
   "locator.extent:page_not_mapped": explain("A cited page falls between labelled pages, on a page with no established label, so it could not be checked.", UNLOCATED_WHY, ["Look at the page. If its number can be established, add it to the page map and run `source label`."], ["relabel"]),
@@ -128092,10 +128148,10 @@ var LIGATURES = {
 var QUOTES = { "\u201C": '"', "\u201D": '"', "\u2018": "'", "\u2019": "'" };
 var SOFT_HYPHEN = "\xAD";
 var LETTER2 = /\p{L}/u;
-var MARK = /\p{M}/u;
+var MARK2 = /\p{M}/u;
 function joinAfter(text, at) {
   let back = at - 1;
-  while (back >= 0 && (text[back] === SOFT_HYPHEN || MARK.test(text[back])))
+  while (back >= 0 && (text[back] === SOFT_HYPHEN || MARK2.test(text[back])))
     back--;
   if (!LETTER2.test(codeBefore(text, back + 1)))
     return;
@@ -128174,7 +128230,7 @@ function stretchAt(stretches, at) {
   const found = stretches[firstWhere(stretches.length, (i) => stretches[i].end > at)];
   return found && found.start <= at ? found : undefined;
 }
-function fold(original, side, preformatted = []) {
+function fold2(original, side, preformatted = []) {
   const chunks = [];
   let out = [];
   const origins = new Origins;
@@ -128225,7 +128281,7 @@ function fold(original, side, preformatted = []) {
     let end = i + String.fromCodePoint(original.codePointAt(i)).length;
     while (end < original.length) {
       const next = String.fromCodePoint(original.codePointAt(end));
-      if (!MARK.test(next))
+      if (!MARK2.test(next))
         break;
       end += next.length;
     }
@@ -128256,7 +128312,7 @@ function fold(original, side, preformatted = []) {
     starts: (at) => origins.starts(at)
   };
 }
-var foldQuotation = (quotation) => fold(quotation.trim(), "quotation");
+var foldQuotation = (quotation) => fold2(quotation.trim(), "quotation");
 var codeBefore = (text, at) => {
   if (at <= 0)
     return "";
@@ -128418,7 +128474,7 @@ function viewOf(loaded) {
     level: String(conversion.level),
     parts,
     streams,
-    folded: (name) => folded[name] ??= fold(streams[name].text, "stored", name === "main" ? preformatted(view) : []),
+    folded: (name) => folded[name] ??= fold2(streams[name].text, "stored", name === "main" ? preformatted(view) : []),
     part: (index) => byIndex.get(index),
     partsOf: (name, start, end) => streams[name].spans.filter((s) => s.start < end && s.end > start).map((s) => s.index),
     address: (name, start, end) => streams[name].spans.filter((s) => s.start < end && s.end > start).map((s) => {
@@ -130030,7 +130086,7 @@ var TERMS = new Set(["page", "folio", "chapter", "paragraph", "line"]);
 // packages/core/src/matching/kept-hyphens.ts
 var EDGES = /^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu;
 var HYPHEN = /[-\u2010\u2011]/gu;
-var folded = (text) => fold(text, "quotation").text;
+var folded = (text) => fold2(text, "quotation").text;
 function keptHyphensIn(quotation, words) {
   const listed = new Map;
   for (const word of words) {
@@ -130144,7 +130200,7 @@ function placeJudge(views, locator) {
 }
 
 // packages/core/src/source-view.ts
-var foldStored = (text) => fold(text, "stored");
+var foldStored = (text) => fold2(text, "stored");
 function quotesWhole(exact, quotation, keptHyphens) {
   const words = foldStored(exact);
   const all = words.text.trim();
@@ -141611,7 +141667,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.27",
+  version: "0.0.28",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",

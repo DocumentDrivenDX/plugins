@@ -19806,6 +19806,60 @@ function untraceableVersion(version, basis, address) {
   return read?.version !== version || read.version_basis !== basis;
 }
 
+// packages/records/src/verbatim.ts
+var SPACE = /\p{White_Space}/u;
+var SPACES = /^\p{White_Space}+|\p{White_Space}+$/gu;
+var MARK = /\p{M}/u;
+function fold(original) {
+  const out = [];
+  const from = [];
+  const to = [];
+  const first = [];
+  const push = (text, start, end) => {
+    for (let k = 0;k < text.length; k++) {
+      out.push(text[k]);
+      from.push(start);
+      to.push(end);
+      first.push(k === 0);
+    }
+  };
+  for (let i = 0;i < original.length; ) {
+    if (SPACE.test(original[i])) {
+      let end = i + 1;
+      while (end < original.length && SPACE.test(original[end]))
+        end++;
+      push(" ", i, end);
+      i = end;
+      continue;
+    }
+    let end = i + String.fromCodePoint(original.codePointAt(i)).length;
+    while (end < original.length) {
+      const next = String.fromCodePoint(original.codePointAt(end));
+      if (!MARK.test(next))
+        break;
+      end += next.length;
+    }
+    push(original.slice(i, end).normalize("NFC"), i, end);
+    i = end;
+  }
+  return { text: out.join(""), from, to, first };
+}
+function findVerbatim(text, words) {
+  const exact = text.indexOf(words);
+  if (exact !== -1 && words !== "")
+    return { start: exact, end: exact + words.length };
+  const sought = fold(words.replace(SPACES, "")).text;
+  if (sought === "")
+    return;
+  const hay = fold(text);
+  for (let at = hay.text.indexOf(sought);at !== -1; at = hay.text.indexOf(sought, at + 1)) {
+    const after = at + sought.length;
+    if (hay.first[at] && (after === hay.text.length || hay.first[after]))
+      return { start: hay.from[at], end: hay.to[after - 1] };
+  }
+  return;
+}
+
 // packages/records/src/repository.ts
 var isRepositoryAddress = (value) => isLocationAddress(value) && !/[?#\s]/.test(value);
 var isRepositoryPath = (value) => value.length <= 1000 && !/[\u0000-\u001f\u007f\\]/.test(value) && value.split("/").every((step) => step !== "" && step !== "." && step !== "..");
@@ -25744,7 +25798,7 @@ function supportVerdictProblems(record, passageText) {
   if (typeof record.quoted === "string") {
     if (record.quoted.trim() === "")
       out.push({ code: "empty_value", field: "/quoted" });
-    else if (typeof passageText === "string" && !passageText.includes(record.quoted)) {
+    else if (typeof passageText === "string" && !findVerbatim(passageText, record.quoted)) {
       out.push({ code: "support_quote_not_in_passage", field: "/quoted" });
     }
   }
@@ -27622,6 +27676,8 @@ var TEMPLATES = {
   "quote.page:place_unknown": explain("Where the quoted words lie could not be compared with the locator: that part of the text has no such page label, chapter, section or paragraph.", PAGE_WHY, ["Establish the page labels (`source pages`, `source label`) from what shows them, or cite a locator the source's text has."], ["relabel"]),
   "quote.page:check_error": CHECK_FAILED,
   "locator.extent:outside_extent": explain("A citation's locator is outside the extent recorded for the work.", LOCATOR_WHY, ["Check the locator against the work and correct it. If the recorded extent is wrong, correct the source record."], ["repoint"]),
+  "locator.extent:crosses_chapter": explain("A cited page range runs across more than one chapter of the book.", LOCATOR_WHY, ["Check the page range against the book's chapters and cite the chapter the words come from, or cite each chapter's pages on its own."], ["repoint"]),
+  "locator.extent:wrong_chapter": explain("A citation's pages fall in a different chapter of the same book.", LOCATOR_WHY, ["Check the page range against that chapter and correct the citation, or cite the chapter the pages belong to."], ["repoint"]),
   "locator.extent:outside_page_map": explain("A cited page, chapter or paragraph is outside those in your source files.", LOCATOR_WHY, ["Check the number against the source and correct it. If it is right, your source file holds only part of the work or leaves that page without a label."], ["repoint", "capture_source"]),
   "locator.extent:section_not_found": explain("A citation names a section, or a paragraph within one, that is not among the headings and paragraphs in your source files.", LOCATOR_WHY, ["Find the words with `passage find`, capture them, and cite the passage, so that the section and paragraph are copied. If the locator is right, your source file may hold only part of the work."], ["repoint", "capture_passage"]),
   "locator.extent:page_not_mapped": explain("A cited page falls between labelled pages, on a page with no established label, so it could not be checked.", UNLOCATED_WHY, ["Look at the page. If its number can be established, add it to the page map and run `source label`."], ["relabel"]),
@@ -27725,7 +27781,7 @@ var PROBLEMS = {
   choice_not_by_person: "a round choice is the author's, so it names a person who made it, not a model or software",
   choice_digests_differ: "a round choice that gives claim digests gives one for each claim it names",
   support_not_separate: "a claim-support judgment is saved only when it was made in a context separate from the one that drafted the claim",
-  support_quote_not_in_passage: "the words a claim-support judgment quotes are not in the passage it judged, character for character",
+  support_quote_not_in_passage: "the words a claim-support judgment quotes are not in the passage it judged, character for character apart from white space and the Unicode spelling of the same characters",
   support_problem_on_supported: "a verdict of supported names no problem; a claim that goes beyond, overstates or reverses its passage is partly supported or unsupported",
   support_not_by_model: "a claim-support verdict is a model's judgment, so the stamp of who checked names a model",
   empty_value: "the value is empty",
@@ -27893,10 +27949,10 @@ var LIGATURES = {
 var QUOTES = { "\u201C": '"', "\u201D": '"', "\u2018": "'", "\u2019": "'" };
 var SOFT_HYPHEN = "\xAD";
 var LETTER2 = /\p{L}/u;
-var MARK = /\p{M}/u;
+var MARK2 = /\p{M}/u;
 function joinAfter(text, at) {
   let back = at - 1;
-  while (back >= 0 && (text[back] === SOFT_HYPHEN || MARK.test(text[back])))
+  while (back >= 0 && (text[back] === SOFT_HYPHEN || MARK2.test(text[back])))
     back--;
   if (!LETTER2.test(codeBefore(text, back + 1)))
     return;
@@ -27975,7 +28031,7 @@ function stretchAt(stretches, at) {
   const found = stretches[firstWhere(stretches.length, (i) => stretches[i].end > at)];
   return found && found.start <= at ? found : undefined;
 }
-function fold(original, side, preformatted = []) {
+function fold2(original, side, preformatted = []) {
   const chunks = [];
   let out = [];
   const origins = new Origins;
@@ -28026,7 +28082,7 @@ function fold(original, side, preformatted = []) {
     let end = i + String.fromCodePoint(original.codePointAt(i)).length;
     while (end < original.length) {
       const next = String.fromCodePoint(original.codePointAt(end));
-      if (!MARK.test(next))
+      if (!MARK2.test(next))
         break;
       end += next.length;
     }
@@ -28057,7 +28113,7 @@ function fold(original, side, preformatted = []) {
     starts: (at) => origins.starts(at)
   };
 }
-var foldQuotation = (quotation) => fold(quotation.trim(), "quotation");
+var foldQuotation = (quotation) => fold2(quotation.trim(), "quotation");
 var WORDISH = /[\p{L}\p{M}\p{N}]/u;
 var UNSPACED = /[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Thai}\p{sc=Lao}\p{sc=Khmer}\p{sc=Myanmar}]/u;
 var JOINER = /['\-\u2010]/;
@@ -28599,7 +28655,7 @@ function viewOf(loaded) {
     level: String(conversion.level),
     parts,
     streams,
-    folded: (name) => folded[name] ??= fold(streams[name].text, "stored", name === "main" ? preformatted(view) : []),
+    folded: (name) => folded[name] ??= fold2(streams[name].text, "stored", name === "main" ? preformatted(view) : []),
     part: (index) => byIndex.get(index),
     partsOf: (name, start, end) => streams[name].spans.filter((s) => s.start < end && s.end > start).map((s) => s.index),
     address: (name, start, end) => streams[name].spans.filter((s) => s.start < end && s.end > start).map((s) => {
@@ -30444,23 +30500,241 @@ function overall(wheres, outside) {
   return { outcome: "pass" };
 }
 var TERMS = new Set(["page", "folio", "chapter", "paragraph", "line"]);
+function pageSpan(text) {
+  const folded = text.trim().replace(/[\u2013\u2014]/g, "-").replace(/\s/g, "");
+  const match = /^(\d+)-(\d+)$/.exec(folded);
+  if (!match)
+    return;
+  const rawFirst = match[1];
+  const rawLast = match[2];
+  const first = Number(rawFirst);
+  let last = Number(rawLast);
+  if (rawLast.length < rawFirst.length) {
+    const prefix = rawFirst.slice(0, rawFirst.length - rawLast.length);
+    last = Number(prefix + rawLast);
+    if (last < first)
+      last = Number(`${Number(prefix) + 1}${rawLast}`);
+  }
+  if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last - first > 5000)
+    return;
+  return { first, last };
+}
+function arabicPages(value, end) {
+  const parts = locatorParts(value, end);
+  if (parts.length === 0)
+    return;
+  const out = [];
+  for (const part of parts) {
+    const first = numberOf(part.first);
+    const last = numberOf(part.last);
+    if (!first || !last || first.style !== "arabic" || last.style !== "arabic" || last.value < first.value)
+      return;
+    out.push({ first: first.value, last: last.value });
+  }
+  return out;
+}
+var relationsOf = (data) => Array.isArray(data.relations) ? data.relations.filter(isObject) : [];
+function parentBook(data) {
+  const parent = relationsOf(data).find((relation) => relation.type === "part_of" && typeof relation.target === "string");
+  return parent ? String(parent.target) : undefined;
+}
+var bookOf = (data) => parentBook(data) ?? String(data.id);
+function labelOf(data) {
+  if (typeof data.citation_key === "string" && data.citation_key.trim() !== "")
+    return data.citation_key;
+  const title = data.title;
+  if (isObject(title) && typeof title.value === "string" && title.value.trim() !== "")
+    return title.value;
+  return "a chapter";
+}
+var newestFirst = (a, b) => String(b.data.queried_at).localeCompare(String(a.data.queried_at)) || (a.path < b.path ? -1 : 1);
+function responseOf(data) {
+  if (typeof data.response !== "string")
+    return;
+  try {
+    const value = JSON.parse(data.response);
+    return isObject(value) ? value : undefined;
+  } catch {
+    return;
+  }
+}
+function catalogueExtent(corpus, source) {
+  for (const file of [...activeWhere(corpus, "resolution", "source", source)].sort(newestFirst)) {
+    if (String(file.data.resolver) !== "crossref")
+      continue;
+    const response = responseOf(file.data);
+    if (!response || Array.isArray(response.chapters) || typeof response.page !== "string")
+      continue;
+    const span = pageSpan(response.page);
+    if (span)
+      return span;
+  }
+  return;
+}
+function recordedSpans(data) {
+  const recorded = (Array.isArray(data.extents) ? data.extents : []).filter(isObject).filter((extent) => extent.label === "page");
+  if (recorded.length === 0)
+    return;
+  return recorded.flatMap((extent) => {
+    const first = numberOf(String(extent.first));
+    const last = numberOf(String(extent.last));
+    if (!first || !last || first.style !== "arabic" || last.style !== "arabic" || last.value < first.value)
+      return [];
+    return [{ first: first.value, last: last.value }];
+  });
+}
+function listSpans(response) {
+  if (!response || !Array.isArray(response.chapters))
+    return;
+  return response.chapters.filter(isObject).flatMap((chapter) => {
+    if (typeof chapter.title !== "string" || typeof chapter.page !== "string")
+      return [];
+    const span = pageSpan(chapter.page);
+    return span ? [{ label: chapter.title, ...span }] : [];
+  });
+}
+function chapterIndex(texts) {
+  return once(texts.corpus, "chapter spans", () => {
+    const byBook = new Map;
+    const add = (book, chapter) => {
+      const list = byBook.get(book);
+      if (list)
+        list.push(chapter);
+      else
+        byBook.set(book, [chapter]);
+    };
+    for (const file of texts.corpus.records) {
+      const data = file.data;
+      if (file.state !== "ok" || data?.kind !== "source" || isRetired(data) || typeof data.id !== "string")
+        continue;
+      const recorded = recordedSpans(data);
+      const catalogue = recorded === undefined ? catalogueExtent(texts.corpus, data.id) : undefined;
+      const spans = recorded ?? (catalogue ? [catalogue] : []);
+      if (spans.length === 0)
+        continue;
+      for (const relation of relationsOf(data)) {
+        if (relation.type !== "part_of" || typeof relation.target !== "string")
+          continue;
+        for (const span of spans)
+          add(relation.target, { label: labelOf(data), ...span, source: data.id });
+      }
+    }
+    const bySource = new Map;
+    for (const file of activeRecords(texts.corpus, "resolution")) {
+      const source = String(file.data.source);
+      const list = bySource.get(source);
+      if (list)
+        list.push(file);
+      else
+        bySource.set(source, [file]);
+    }
+    for (const [source, files] of bySource) {
+      for (const file of files.sort(newestFirst)) {
+        if (String(file.data.resolver) !== "crossref")
+          continue;
+        const spans = listSpans(responseOf(file.data));
+        if (spans === undefined)
+          continue;
+        for (const span of spans)
+          add(source, span);
+        break;
+      }
+    }
+    return byBook;
+  });
+}
+var named = (chapters) => {
+  const seen = new Set;
+  const out = [];
+  for (const chapter of chapters) {
+    const value = `${chapter.label}, pages ${chapter.first}-${chapter.last}`;
+    if (seen.has(value))
+      continue;
+    seen.add(value);
+    out.push(meta2("chapter", value));
+  }
+  return out;
+};
+function heldChapters(parts, chapters) {
+  const holders = chapters.filter((chapter) => parts.every((part) => part.first >= chapter.first && part.last <= chapter.last));
+  const seen = new Set;
+  const unique = holders.filter((chapter) => {
+    const key = `${chapter.first}-${chapter.last}`;
+    if (seen.has(key))
+      return false;
+    seen.add(key);
+    return true;
+  });
+  if (unique.length !== 1)
+    return [];
+  const one = unique[0];
+  return holders.filter((chapter) => chapter.first === one.first && chapter.last === one.last);
+}
+function judgeChapters(parts, chapters) {
+  const seen = new Set;
+  const unique = chapters.filter((chapter) => {
+    const key = `${chapter.first}-${chapter.last}`;
+    if (seen.has(key))
+      return false;
+    seen.add(key);
+    return true;
+  });
+  let crosses = false;
+  let outside = false;
+  for (const part of parts) {
+    const containers = unique.filter((chapter) => part.first >= chapter.first && part.last <= chapter.last);
+    const hit = unique.filter((chapter) => part.first <= chapter.last && chapter.first <= part.last);
+    const separate = hit.filter((chapter) => containers.every((container) => chapter.last < container.first || chapter.first > container.last));
+    if (containers.length >= 1 && separate.length === 0)
+      continue;
+    if (containers.length >= 1 && separate.length > 0 || hit.length >= 2)
+      crosses = true;
+    else
+      outside = true;
+  }
+  if (crosses)
+    return "crosses";
+  if (outside)
+    return "outside";
+  return "inside";
+}
 function judgeLocator(texts, source, locator) {
   const term = String(locator.label);
   const value = String(locator.value);
+  const pages = term === "page" ? arabicPages(value, locator.end) : undefined;
+  const chapters = pages ? chapterIndex(texts).get(bookOf(source)) ?? [] : [];
+  const placed = pages && chapters.length > 0 ? judgeChapters(pages, chapters) : undefined;
+  if (pages && placed === "crosses") {
+    const met = chapters.filter((chapter) => pages.some((part) => part.first <= chapter.last && chapter.first <= part.last));
+    return { outcome: "fail", reason: "crosses_chapter", evidence: named(met) };
+  }
   const recorded = (Array.isArray(source.extents) ? source.extents : []).filter(isObject).filter((e) => e.label === term);
-  if (recorded.length > 0) {
-    const shown = meta2("extent", `${term} ${recorded.map((e) => `${String(e.first)}-${String(e.last)}`).join(", ")} (recorded on the source)`);
-    const ranges = recorded.flatMap((e) => {
+  const catalogue = recorded.length === 0 && term === "page" ? catalogueExtent(texts.corpus, String(source.id)) : undefined;
+  if (recorded.length > 0 || catalogue) {
+    const shown = catalogue ? meta2("extent", `page ${catalogue.first}-${catalogue.last} (in a saved Crossref record)`) : meta2("extent", `${term} ${recorded.map((e) => `${String(e.first)}-${String(e.last)}`).join(", ")} (recorded on the source)`);
+    const ranges = catalogue ? [{ style: "arabic", first: catalogue.first, last: catalogue.last }] : recorded.flatMap((e) => {
       const [first, last] = [numberOf(String(e.first)), numberOf(String(e.last))];
       return first && last && first.style === last.style ? [{ style: first.style, first: first.value, last: last.value }] : [];
     });
+    const compared = catalogue ? [{ label: "page", first: String(catalogue.first), last: String(catalogue.last) }] : recorded;
     const wheres = locatorParts(value, locator.end).map((p) => {
-      if (recorded.some((e) => p.first === p.last && (p.first === e.first || p.first === e.last)))
+      if (compared.some((e) => p.first === p.last && (p.first === e.first || p.first === e.last)))
         return "inside";
       const where = against(p, ranges);
       return where === "gap" ? "outside" : where;
     });
-    return { ...overall(wheres, "outside_extent"), evidence: [shown] };
+    const judged = overall(wheres, "outside_extent");
+    if (judged.outcome === "fail" && pages && parentBook(source)) {
+      const siblings = chapters.filter((chapter) => chapter.source !== String(source.id));
+      const held = siblings.filter((chapter) => pages.some((part) => part.first >= chapter.first && part.last <= chapter.last));
+      if (pages.every((part) => siblings.some((chapter) => part.first >= chapter.first && part.last <= chapter.last))) {
+        return { outcome: "fail", reason: "wrong_chapter", evidence: [shown, ...named(held)] };
+      }
+    }
+    const evidence = [shown];
+    if (judged.outcome === "pass" && pages)
+      evidence.push(...named(heldChapters(pages, chapters)));
+    return { ...judged, evidence };
   }
   const ids = texts.idsOf(String(source.id));
   const unused = ids.filter((id) => !texts.usable(id));
@@ -30485,6 +30759,11 @@ function judgeLocator(texts, source, locator) {
   const mapped = TERMS.has(term) ? mappedPlaces(texts, String(source.id), term) : undefined;
   if (!mapped || mapped.labels.size === 0) {
     const unpaged = (term === "page" || term === "folio") && ids.length > 0 && ids.every((id) => !texts.view(id).paged);
+    if (!unpaged && pages && placed === "inside" && !parentBook(source) && ids.length === 0) {
+      const held = heldChapters(pages, chapters);
+      if (held.length > 0)
+        return { outcome: "pass", evidence: named(held) };
+    }
     return unverifiable("no_extent", ...unpaged ? [meta2("problem", "the source's text here has no pages, so a page number cannot be checked against it")] : []);
   }
   const name = term === "chapter" ? "chapters" : term === "paragraph" ? "paragraphs" : term === "line" ? "lines" : "printed pages";
@@ -30499,7 +30778,10 @@ function judgeLocator(texts, source, locator) {
       return "inside";
     return against(part, ranges);
   });
-  return { ...overall(wheres, "outside_page_map"), evidence };
+  const judged = overall(wheres, "outside_page_map");
+  if (judged.outcome === "pass" && pages)
+    evidence.push(...named(heldChapters(pages, chapters)));
+  return { ...judged, evidence };
 }
 function locatorResults(corpus, texts = new SourceTexts(corpus)) {
   const located = cited(corpus).uses.filter((use) => use.locator && use.matches.length === 1);
@@ -30532,7 +30814,7 @@ function locatorResults(corpus, texts = new SourceTexts(corpus)) {
 // packages/core/src/matching/kept-hyphens.ts
 var EDGES = /^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu;
 var HYPHEN = /[-\u2010\u2011]/gu;
-var folded = (text) => fold(text, "quotation").text;
+var folded = (text) => fold2(text, "quotation").text;
 function keptHyphensIn(quotation, words) {
   const listed = new Map;
   for (const word of words) {
@@ -30965,7 +31247,7 @@ var WHY = {
   no_source_file: "The passage names no source file that this project holds in readable form, so there is no text to show. Nothing is highlighted. Run `check`.",
   damaged_file: "The source file is damaged or breaks a record rule, so none of its text is used. Nothing is highlighted. Run `check` for what is wrong with it."
 };
-var foldStored = (text) => fold(text, "stored");
+var foldStored = (text) => fold2(text, "stored");
 function quotationsAway(exact, quoted, keptHyphens) {
   const words = foldStored(exact);
   return quoted.filter((quotation) => {
@@ -32053,7 +32335,7 @@ function identifierResults(corpus, texts = new SourceTexts(corpus)) {
 var list4 = (value) => Array.isArray(value) ? value.filter(isObject) : [];
 var strings2 = (value) => Array.isArray(value) ? value.filter((v) => typeof v === "string") : [];
 var filled = (value) => typeof value === "string" && value.trim() !== "" ? value : undefined;
-var labelOf = (construct) => isObject(construct.label) ? filled(construct.label.value) : undefined;
+var labelOf2 = (construct) => isObject(construct.label) ? filled(construct.label.value) : undefined;
 var unreadableSource = (corpus, id) => corpus.records.some((f) => (f.state === "unreadable" || f.state === "version_unsupported") && f.path === `records/sources/${id}.json`);
 function constructCompleteResults(corpus) {
   const check = "construct.complete";
@@ -32062,7 +32344,7 @@ function constructCompleteResults(corpus) {
     const ownership = data.ownership === "author" || data.ownership === "borrowed" ? data.ownership : undefined;
     const missing = [...ownership ? [] : ["ownership"], ...filled(data.definition) ? [] : ["definition"]];
     const evidence = [{ name: "construct_file", class: "location", value: construct.path }];
-    const label = labelOf(data);
+    const label = labelOf2(data);
     if (label)
       evidence.push({ name: "construct_label", class: "manuscript", value: label });
     if (Array.isArray(data.origins) && isObject(data.created) && isObject(data.created.by) && data.created.by.kind === "model" && !isReviewed(construct)) {
@@ -32149,7 +32431,7 @@ var escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 var register = (corpus) => once(corpus, "construct register", () => {
   const entries = new Map;
   for (const construct of active(corpus, "construct").filter(takesPart)) {
-    const label = labelOf(construct.data)?.trim();
+    const label = labelOf2(construct.data)?.trim();
     if (!label)
       continue;
     const words = plain(label).split(/\s+/);
@@ -32608,7 +32890,7 @@ function documentResults(corpus) {
     const first = sorted[0];
     const quotations = sorted.flatMap((c) => typeof c.data.quotation === "string" ? [c.data.quotation] : []);
     quotedIn(sentence).forEach((words, n) => {
-      const found = quotations.some((q) => findQuotation(fold(q, "stored"), words) !== undefined);
+      const found = quotations.some((q) => findQuotation(fold2(q, "stored"), words) !== undefined);
       out.push(result({
         check: CHECK3,
         outcome: found ? "pass" : "fail",
@@ -33794,7 +34076,7 @@ function ownWords(text) {
   out.push(text.slice(from));
   return out.filter((stretch) => stretch.trim() !== "");
 }
-var ownClaims = (corpus) => once(corpus, "own claims, folded", () => active(corpus, "claim").filter((claim) => isOwn(claim) && typeof claim.data.text === "string").map((claim) => ({ claim, stretches: ownWords(String(claim.data.text)).map((stretch) => fold(stretch, "quotation")) })));
+var ownClaims = (corpus) => once(corpus, "own claims, folded", () => active(corpus, "claim").filter((claim) => isOwn(claim) && typeof claim.data.text === "string").map((claim) => ({ claim, stretches: ownWords(String(claim.data.text)).map((stretch) => fold2(stretch, "quotation")) })));
 var unreadClaims = (corpus) => corpus.records.filter((f) => (f.state === "unreadable" || f.state === "version_unsupported") && f.path.startsWith("records/claims/")).map((f) => f.path);
 var otherFirstCase = (quotation) => quotation.replace(/\p{L}/u, (letter) => {
   const lower = letter.toLowerCase();
@@ -34291,13 +34573,48 @@ function leftOutOf(text, found, sources) {
 
 // packages/core/src/checks/numbers.ts
 var FIGURE = /(?<![\p{L}\p{N}.,])\d+(?:[.,]\d+)*(?:\s?%)?/gu;
+var PIN = /(?<=(?:1[5-9]|20)\d\d[a-z]?\s*[,:;]\s*)(\d+(?:\s*[-\u2013\u2014]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-\u2013\u2014]\s*\d+)?)*)(?=\s*(?:\)|;|\.(?!\d)|\[|,\s*(?:citing|see)\b|$))/gi;
+function pinKey(span) {
+  const text = span.trim().replace(/[\u2013\u2014]/g, "-").replace(/\s/g, "");
+  if (!/^(\d+(?:-\d+)?)(?:,\d+(?:-\d+)?)*$/.test(text))
+    return;
+  const parts = text.split(",").map((part) => {
+    const [rawFirst, rawLast] = part.split("-");
+    const first = Number(rawFirst);
+    if (rawLast === undefined)
+      return `${first}-${first}`;
+    let last = Number(rawLast);
+    if (rawLast.length < rawFirst.length) {
+      const prefix = rawFirst.slice(0, rawFirst.length - rawLast.length);
+      last = Number(prefix + rawLast);
+      if (last < first)
+        last = Number(String(Number(prefix) + 1) + rawLast);
+    }
+    return last < first ? undefined : `${first}-${last}`;
+  });
+  return parts.some((part) => part === undefined) ? undefined : parts.join(",");
+}
+function stripLocatorPins(text, locators) {
+  const keys = new Set(locators.flatMap((locator) => {
+    const key = pinKey(locator);
+    return key === undefined ? [] : [key];
+  }));
+  if (keys.size === 0)
+    return text;
+  return text.replace(PIN, (span) => {
+    const key = pinKey(span);
+    return key !== undefined && keys.has(key) ? " _ " : span;
+  });
+}
 function readNumbers(sentence, quotation, locators = [], sources = []) {
   let text = sentence.replace(/\u201C[^\u201D]*\u201D|"[^"]*"/g, " _ ");
   if (quotation)
     text = text.split(quotation).join(" _ ");
   for (const locator of locators) {
-    text = text.replace(new RegExp(`\\b(?:pp?\\.|pages?|chapters?|ch\\.|paragraphs?)\\s*${locator.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "gi"), " _ ");
+    const body = locator.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[\u2013\u2014-]/g, "[-\\u2013\\u2014]");
+    text = text.replace(new RegExp(`\\b(?:pp?\\.|pages?|chapters?|ch\\.|paragraphs?)\\s*${body}`, "gi"), " _ ");
   }
+  text = stripLocatorPins(text, locators);
   const found = [...text.matchAll(FIGURE)].flatMap((m) => {
     const after = text.slice(m.index + m[0].length);
     const figure = m[0].replace(/\s/g, "");
@@ -34562,7 +34879,7 @@ function footnoteResults(corpus) {
 // packages/core/src/checks/original.ts
 var at5 = (name, value) => ({ name, class: "location", value });
 var meta7 = (name, value) => ({ name, class: "metadata", value });
-function originalResults(corpus, tools) {
+function originalResults(corpus, tools, fresh = new Map) {
   const check = "source.original";
   return activeTexts(corpus).flatMap(([id, text]) => {
     const data = text.manifest.data;
@@ -34592,8 +34909,25 @@ function originalResults(corpus, tools) {
         evidence: [...evidence, ...upstreamWords, meta7("coverage", "not compared with its original: its text is not here")]
       })];
     }
+    const live = fresh.get(id);
+    if (live && live.differing.length > 0) {
+      const shown = live.differing.slice(0, 5).flatMap((p) => p.differences.slice(0, 2).flatMap((d) => [
+        { name: `committed_reading_at_index_${p.index}`, class: "source_text", value: d.reading },
+        { name: `fresh_reading_at_index_${p.index}`, class: "source_text", value: d.other }
+      ]));
+      return [result({
+        ...shared,
+        outcome: "fail",
+        reason: "conversion_differs",
+        locus: `${id}#conversion`,
+        evidence: [...evidence, meta7("differing", `${live.differing.length} of ${live.parts} parts differ, at index ${live.differing.slice(0, 20).map((p) => p.index).join(", ")}`), ...shown]
+      })];
+    }
+    if (live) {
+      return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, meta7("fresh_conversion", `all ${live.parts} parts agree with a conversion of the original made on this computer`)] })];
+    }
     if (runs.length === 0) {
-      return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, meta7("fresh_conversion", "none recorded: this says nothing about the text against the original")] })];
+      return [result({ ...shared, outcome: "pass", locus: id, evidence: [...evidence, ...upstreamWords, meta7("fresh_conversion", "none recorded, and the original was not here to convert again (`ingest` records a comparison only when it finds a difference): this says nothing about the text against the original")] })];
     }
     const run = runs.find((r) => currentRun(r.data, text, tools));
     if (!run) {
@@ -34804,7 +35138,7 @@ var IMPLEMENTED_CHECKS = {
   "source.pages": pageResults,
   "source.labels": labelResults,
   "source.footnotes": footnoteResults,
-  "source.original": (c, x) => originalResults(c, x.tools),
+  "source.original": (c, x) => originalResults(c, x.tools, x.fresh),
   "source.changed": (c, x) => changedResults(c, x.texts),
   "cite.key": citeKeyResults,
   "bib.uncited": uncitedResults,
@@ -36054,7 +36388,7 @@ function anchorOf(line) {
   return index === undefined || start === undefined || end === undefined || stream !== "main" && stream !== "notes" ? undefined : { index, stream, start, end };
 }
 var compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
-var fold2 = (value) => value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+var fold3 = (value) => value.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
 function reportPlaces(view) {
   const found = new Map;
   if (!view || view.state !== "read")
@@ -36199,16 +36533,16 @@ class EvidenceDocuments {
         texts: files.length
       };
       this.bySource.set(id, { summary, files, passages });
-      this.found.set(id, fold2([summary.title, summary.key, id].filter(Boolean).join(" ")));
+      this.found.set(id, fold3([summary.title, summary.key, id].filter(Boolean).join(" ")));
     }
     const rank = (s) => s.places > 0 ? 0 : s.used > 0 ? 1 : 2;
-    this.summaries = [...this.bySource.values()].map((s) => s.summary).sort((a, b) => rank(a) - rank(b) || compare(fold2(a.title ?? a.key ?? a.id), fold2(b.title ?? b.key ?? b.id)) || compare(a.id, b.id));
+    this.summaries = [...this.bySource.values()].map((s) => s.summary).sort((a, b) => rank(a) - rank(b) || compare(fold3(a.title ?? a.key ?? a.id), fold3(b.title ?? b.key ?? b.id)) || compare(a.id, b.id));
   }
   get count() {
     return this.summaries.length;
   }
   page({ text: words = "", offset = 0, limit = 100 }) {
-    const asked = fold2(words).split(/\s+/u).filter(Boolean);
+    const asked = fold3(words).split(/\s+/u).filter(Boolean);
     const matching = asked.length === 0 ? this.summaries : this.summaries.filter((s) => asked.every((w) => this.found.get(s.id).includes(w)));
     const most = Math.max(1, Math.min(limit, MOST_DOCUMENT_ROWS));
     return { total: matching.length, offset, sources: matching.slice(offset, offset + most) };
@@ -55117,7 +55451,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.27",
+  version: "0.0.28",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
