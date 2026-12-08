@@ -53,21 +53,21 @@ stories.
    User Story, Solution Design, or Technical Design. Those artifacts may name or
    reference the need for an interface; they do not define the normative
    surface inline.
-5. Give each user-story acceptance criterion a stable `US-<n>-AC<m>` ID in
-   Given/When/Then form so the story test plan can map it to tests by name.
-   Decompose to a **coverage floor** (minimum rigor, not equal depth): every PRD
-   functional requirement `FR-n` maps to ≥1 user story (don't bundle unrelated
-   `FR-n`s without justification), and every acceptance criterion gets ≥1 test
-   that *exercises* it — a named test with no relevant assertion is `UNTESTED`,
-   not covered. An untested AC blocks unless a reviewed manual/non-automatable
-   exception is recorded with evidence. Every covering test must **cite the AC
-   ID it covers** in the canonical, parseable syntax `@covers US-<n>-AC<m>` so
-   traceability is machine-checkable — an exercising, passing test that omits
-   the citation is `UNCITED_COVERAGE` (fix = add the citation, not a new test),
-   distinct from `UNTESTED`; a test that cites an AC it does not exercise is
-   `ASSERTED_UNBACKED`. Citation is an additional gate on top of
-   exercise+pass+satisfy, never a replacement.
-6. Validate blocking template checks before treating the artifact as ready.
+5. Give each user-story acceptance criterion a stable `US-<n>-AC<m>` ID
+   in Given/When/Then form. Map every PRD functional requirement (`FR-n`) to at
+   least one story. Record a justification for bundling unrelated requirements.
+   Apply the acceptance-coverage rules in
+   `workflows/concerns/verification/practices.md`.
+   Before creating a feature spec, scan existing `FEAT-*.md` for `max + 1`
+   (`001` when none exist; never reuse an ID) and verify every `depends_on` /
+   `ddx.links` target exists on disk; if one does not, remove the link or ask
+   before writing.
+6. Validate blocking template checks before treating the artifact as ready. If
+   the project has no `docs/helix/01-frame/principles.md`, create it before
+   downstream design by following `workflows/references/principles-resolution.md`
+   §Bootstrap in frame mode, including its customization questions and tension
+   check. At `high`, write the defaults without pausing, record that choice as an
+   assumption, and ask the customization questions in the closeout.
 7. Create follow-up design or implementation work only after the framing
    artifact can govern it.
 
@@ -106,13 +106,6 @@ never a re-selection.
 
 Apply the all-autonomy source-code baseline in `workflows/references/concern-resolution.md`: select `modularity-and-encapsulation` for handwritten source, including libraries; record source-free non-applicability with a reason. Existing selections require explicit adoption rather than silent replacement.
 
-Procedure: `workflows/actions/frame.md` (deeper step detail; this file is the contract).
-
 ## OpenTelemetry Diagnostics
 
-Apply selected `o11y-otel` practice sections, including agent run diagnostics
-where commands/tests need persistent evidence. Preserve applicability without
-silently re-selecting concerns. Require safe run/attempt evidence references,
-verification outcome and capture limits at execution closeout; a quiet console
-is not a pass. Shared schemas stay in Contracts, with actual OTel receiver proof
-for claimed integrations. See `workflows/references/agent-diagnostics.md`.
+Apply selected `o11y-otel` practices and `workflows/references/agent-diagnostics.md`.

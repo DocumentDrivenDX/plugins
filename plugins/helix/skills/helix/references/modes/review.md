@@ -3,14 +3,24 @@
 Use for an explicitly requested fresh-eyes review of a plan, artifact, change,
 or implementation.
 
-1. Define the target and keep the review within that scope. Read the governing
-   requirements, decisions, tests, and changed material that bear on it. Assess
-   cohesion, redundant mechanisms and consequential operations or costs where
-   relevant. Existing test success alone does not justify the design.
-2. Report actionable findings first, with severity, location, and evidence.
+1. Define the target and keep the review within that scope. The review is
+   read-only unless edits are authorized. Read the governing requirements,
+   decisions, tests, and the changed material. Apply the active concern
+   practices, and note redundant operations, duplicated state, and overlapping
+   interfaces. A commit message or blame line is not evidence. Existing test
+   success does not justify the design, and an accepted ADR does not prove
+   implementation.
+2. For completion reviews, trace test-source citations to assertions and
+   observed results under the verification completion contract
+   (`workflows/concerns/verification/practices.md`).
+3. Report actionable findings first, with severity, location, and evidence.
    Verify factual claims about tests, coverage, or metrics before relying on
-   them. Preserve security, correctness, and user-authorized stop rules.
-3. Separate defects from optional improvements.
+   them. A claim that behavior is wrong stays only when a run shows the
+   command, the output, and how that output breaks the governing statement.
+   A design risk or a planning gap may stay as a reasoned finding. Preserve
+   security, correctness, and user-authorized stop rules.
+4. Separate confirmed defects from uncertain observations and optional
+   improvements.
 
 ## Closing Question
 
@@ -26,8 +36,6 @@ question adds no review round and raises no spending limit.
 
 For source changes, review `modularity-and-encapsulation` against Architecture, Contracts, and the project checker evidence. Inspect relevant imports, exports, mutable state/invariants, vendor-type leakage, integration translation and construction ownership. Respect the chosen style and authorized exceptions. Report missing adoption or new violations; do not infer semantics from a populated table.
 
-Procedure: `workflows/actions/fresh-eyes-review.md` supplies additional detail.
-
 ## Fan-out
 
 Apply `workflows/references/work-item-first.md` spending and review rules. One
@@ -35,26 +43,16 @@ pass is the default; additional reviewers must answer distinct risk questions
 within the shared ceiling, not duplicate a full review for consensus.
 
 Use parallel reviewers only when available and useful. Give each a distinct
-question within the same scope. Resolve duplicate or conflicting findings
-before reporting; no reviewer may widen the scope or make edits without
-authorization.
+question within the same scope. Default fix rounds and follow-up retries to a
+fresh subagent given the original brief and prior findings (resume an existing
+subagent only when live state or uncommitted work is costly to move). Resolve
+duplicate or conflicting findings before reporting; no reviewer may widen the
+scope or make edits without authorization.
 
 ## OpenTelemetry Diagnostics
 
-Apply selected `o11y-otel` practice sections, including agent run diagnostics
-where commands/tests need persistent evidence. Preserve applicability without
-silently re-selecting concerns. Require safe run/attempt evidence references,
-verification outcome and capture limits at execution closeout; a quiet console
-is not a pass. Shared schemas stay in Contracts, with actual OTel receiver proof
-for claimed integrations. See `workflows/references/agent-diagnostics.md`.
+Apply selected `o11y-otel` practices and `workflows/references/agent-diagnostics.md`.
 
 ## UX coverage
 
-For affected interactive UI work, apply ux-interaction-patterns and the selected
-component owner. Use workflows/references/ux-evidence.md: a missing STP UX
-Coverage map is an adoption/readiness gap, not retroactive invalidity. Require
-populated AC mappings and review exclusion reasons. For planning/readiness,
-check named planned tests, commands, component gaps and evidence capture; do
-not demand future passing results. For implementation/completion claims,
-check actual test source and observed runtime results; SDK audit evidence
-cannot prove interaction flows.
+For affected interactive UI work, apply `workflows/references/ux-evidence.md`.

@@ -21,7 +21,7 @@ at `docs/helix/01-frame/principles.md`. When no project file exists, HELIX loads
 these defaults.
 
 Principles guide decisions; they are not workflow rules. Process enforcement
-belongs in activity enforcers and ratchets.
+belongs in validators, scripts, and ratchets.
 
 ## Principles
 
@@ -82,7 +82,9 @@ Complete the requested deliverable, which may itself be a specification. Use
 process only to resolve relevant uncertainty or prevent a concrete error. Read
 the target and the authorities that affect it; expand scope only for a relevant
 dependency or conflict. Stop when the requested result is coherent and verified.
-Do not turn every finding into a gate or every edit into an audit. Keep tests
+Do not turn every finding into a gate or every edit into an audit. When an
+instruction repeats twice, encode it as a lint, validator, or script and drop
+the redundant prose. Keep tests
 and evidence appropriate to the claims being made. Ground agent estimates in
 observed token spending; more tokens, documents, or review rounds are not
 progress. Follow the spending and update rules in
@@ -120,8 +122,10 @@ do not repeat “not implemented” banners across specifications.
 
 Do not create separate administrative work solely to normalize document status
 or complete linkages. Update relevant references alongside substantive work.
-When intent is retired, remove or replace obsolete guidance; leave a replacement
-pointer only when readers need it. Existing lifecycle metadata is tolerated,
+When intent is retired, remove or replace obsolete guidance. A behavior change
+follows `workflows/modes/_authoring.md` §One statement of each behavior: revise
+the owning statement, and leave a pointer only when the behavior moved to
+another specification. The pointer names where it went and does not restate it. Existing lifecycle metadata is tolerated,
 not an instruction to migrate it. Product deprecation, contractual sign-off,
 release go/no-go decisions, and safety authorization remain real domain facts
 when explicitly applicable; they are not a generic document lifecycle.
