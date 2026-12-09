@@ -131780,8 +131780,33 @@ var SHOWN_EVIDENCE = {
     "source_files_with_no_text"
   ])
 };
+// packages/core/src/specialist.ts
+var AUTHOR_LEDGER_MAX_BYTES = 16 * 1024 * 1024;
+var DOCSYNC_STATUSES = new Set(["", "not_checked", "current", "stale", "retired"]);
+var DOCSYNC_VERDICTS = new Set(["", "supported", "partly_supported", "unsupported"]);
+var SHEET_OWNED_COLUMNS = new Set(["answer", "verdict", "fix", "reviewer", "note"]);
 // packages/core/src/status.ts
 var ACCEPTING = new Set(["agrees", "corrected"]);
+// packages/core/src/ledger.ts
+var DOCSYNC_STATUSES2 = new Set(["", "not_checked", "current", "stale", "retired"]);
+var NOT_CHECKED_REASONS = new Set(["missing", "no_source_passage"]);
+// packages/core/src/rulings.ts
+var INPUT_FIELDS = new Set([
+  "citation",
+  "decision",
+  "text",
+  "fix",
+  "cause",
+  "specialist",
+  "question",
+  "chapter",
+  "claim",
+  "audit_finding",
+  "date",
+  "version"
+]);
+var SHEET_OWNED_REQUIRED = new Set(["ruling"]);
+var SHEET_OWNED_IF_PRESENT = new Set(["fix", "specialist", "note"]);
 // packages/graph/src/content.ts
 var PIECE = 1 << 20;
 // packages/graph/src/project.ts
@@ -141667,7 +141692,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.28",
+  version: "0.0.29",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
