@@ -120348,6 +120348,7 @@ var KINDS = Object.fromEntries([
 var RECORD_SCHEMA = "stemma.record/0";
 var PROJECT_SCHEMA = "stemma.project/0";
 var PROJECT_FORMAT = 0;
+var CATALOG_PROJECT_FORMAT = 1;
 function recordPath(kind, id) {
   if (kind === "source_text")
     throw new Error("a source text is a manifest, not a file under records/");
@@ -127726,7 +127727,7 @@ function loadFile(file, type) {
     throw error;
   }
   const prefix = (type === "record" ? RECORD_SCHEMA : PROJECT_SCHEMA).split("/")[0];
-  if (isObject2(value) && (newerVersion(value.schema, prefix) || type === "project" && Number(value.format) > PROJECT_FORMAT)) {
+  if (isObject2(value) && (newerVersion(value.schema, prefix) || type === "project" && Number(value.format) > CATALOG_PROJECT_FORMAT)) {
     return { ...base, state: "version_unsupported" };
   }
   const validation = type === "record" ? validateRecord(value, file.path) : validateProject(value);
@@ -141369,7 +141370,7 @@ function queryTypst(typst, root, input, label, systemFonts = false) {
 var WITHHELD_PATH = "Withheld: it holds what looks like a path on someone's machine.";
 var FILE_FIELDS = new Set(["file", "local-url", "localfile", "pdf", "path"]);
 // packages/cli/src/chapter-build.ts
-import { existsSync as existsSync6, lstatSync as lstatSync6, mkdirSync as mkdirSync4, mkdtempSync as mkdtempSync3, readdirSync as readdirSync4, readFileSync as readFileSync9, renameSync as renameSync5, rmSync as rmSync7, writeFileSync as writeFileSync7 } from "fs";
+import { existsSync as existsSync7, lstatSync as lstatSync6, mkdirSync as mkdirSync4, mkdtempSync as mkdtempSync3, readdirSync as readdirSync4, readFileSync as readFileSync9, renameSync as renameSync5, rmSync as rmSync7, writeFileSync as writeFileSync7 } from "fs";
 import { join as join11 } from "path";
 
 // packages/extract/src/index.ts
@@ -141806,7 +141807,7 @@ import { spawnSync as spawnSync2 } from "child_process";
 import {
   appendFileSync,
   closeSync as closeSync2,
-  existsSync as existsSync5,
+  existsSync as existsSync6,
   lstatSync as lstatSync5,
   mkdirSync as mkdirSync3,
   openSync as openSync2,
@@ -141818,10 +141819,12 @@ import {
   rmSync as rmSync6,
   writeFileSync as writeFileSync6
 } from "fs";
-import { dirname as dirname4, isAbsolute as isAbsolute2, join as join10, relative as relative2, resolve as resolve2, sep as sep3 } from "path";
+import { dirname as dirname4, isAbsolute as isAbsolute2, join as join10, relative as relative2, resolve as resolve3, sep as sep3 } from "path";
 
 // packages/workspace/src/catalog-git.ts
 import { spawnSync } from "child_process";
+import { existsSync as existsSync4 } from "fs";
+import { resolve as resolve2 } from "path";
 function catalogGit(root, args, input) {
   const result = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root, ...args], {
     input,
@@ -141890,15 +141893,45 @@ function gitIgnored(root, paths, includeTracked = true) {
 }
 
 class MigrationRefused extends Error {
+  code;
+  constructor(message, code = "other") {
+    super(message);
+    this.code = code;
+  }
+}
+function checkMigrationGitOperation(root) {
+  const markers = [
+    ["MERGE_HEAD", "merge_in_progress", "A Git merge is in progress. Finish or abort the merge before migrating."],
+    ["rebase-merge", "rebase_in_progress", "A Git rebase is in progress. Finish or abort the rebase before migrating."],
+    ["rebase-apply", "rebase_in_progress", "A Git rebase is in progress. Finish or abort the rebase before migrating."],
+    ["REBASE_HEAD", "rebase_in_progress", "A Git rebase is in progress. Finish or abort the rebase before migrating."],
+    ["CHERRY_PICK_HEAD", "git_operation_in_progress", "A Git cherry-pick is in progress. Finish or abort it before migrating."],
+    ["REVERT_HEAD", "git_operation_in_progress", "A Git revert is in progress. Finish or abort it before migrating."],
+    ["BISECT_LOG", "git_operation_in_progress", "A Git bisect is in progress. Finish or reset the bisect before migrating."]
+  ];
+  const result = catalogGit(root, ["rev-parse", ...markers.flatMap(([name]) => ["--git-path", name])]);
+  if (result.status !== 0)
+    return;
+  const paths = result.stdout.toString().split(`
+`);
+  for (let i = 0;i < markers.length; i++) {
+    const rel = paths[i]?.trim();
+    if (!rel)
+      continue;
+    if (existsSync4(resolve2(root, rel))) {
+      const [, code, message] = markers[i];
+      throw new MigrationRefused(message, code);
+    }
+  }
 }
 function checkMigrationIgnores(root, additions) {
   const ignored = gitIgnored(root, additions);
   if (!ignored)
-    throw new MigrationRefused("Git could not check the files migration would add against its ignore rules.");
+    throw new MigrationRefused("Git could not check the files migration would add against its ignore rules.", "ignored_output");
   if (ignored.length)
     throw new MigrationRefused(`Git ignores files migration would add. Change the rules before migrating:
 ${ignored.map(({ path, rule }) => `${path} (${rule})`).join(`
-`)}`);
+`)}`, "ignored_output");
 }
 function checkMigrationSparseOutputs(root, additions) {
   if (additions.length === 0)
@@ -141912,12 +141945,12 @@ function checkMigrationSparseOutputs(root, additions) {
   const paths = additions.map((path) => fromRoot + path);
   const checked = catalogGit(root, ["sparse-checkout", "check-rules", "-z"], `${paths.join("\x00")}\x00`);
   if (sparse.status !== 0 || prefix.status !== 0 || checked.status !== 0) {
-    throw new MigrationRefused(`Git could not check the new files against the sparse checkout rules. ${advice}`);
+    throw new MigrationRefused(`Git could not check the new files against the sparse checkout rules. ${advice}`, "sparse_checkout");
   }
   const included = new Set(checked.stdout.toString().split("\x00"));
   const hidden = additions.filter((path) => !included.has(fromRoot + path));
   if (hidden.length)
-    throw new MigrationRefused(`The sparse checkout excludes files migration would add: ${hidden.map((path) => JSON.stringify(path)).join(", ")}. ${advice}`);
+    throw new MigrationRefused(`The sparse checkout excludes files migration would add: ${hidden.map((path) => JSON.stringify(path)).join(", ")}. ${advice}`, "sparse_checkout");
 }
 
 // packages/workspace/src/catalog-history.ts
@@ -142478,7 +142511,7 @@ function settleSaves(root, saves, tree) {
 function migrationReceipt(root) {
   try {
     const receipt = JSON.parse(readFileSync4(join6(root, MIGRATION_RECEIPT), "utf8"));
-    if (HASH.test(receipt.digest) && Array.isArray(receipt.publish) && receipt.publish.every((file) => typeof file?.path === "string") && validPending({ ...receipt.origin, add: [] }))
+    if (HASH.test(receipt.digest) && Array.isArray(receipt.publish) && receipt.publish.every((file) => typeof file?.path === "string") && (receipt.remove === undefined || Array.isArray(receipt.remove) && receipt.remove.every((file) => typeof file?.path === "string")) && validPending({ ...receipt.origin, add: [] }))
       return receipt;
   } catch {}
 }
@@ -142679,7 +142712,7 @@ function readDocuments(root, patterns) {
 }
 
 // packages/workspace/src/staged.ts
-import { existsSync as existsSync4, mkdirSync as mkdirSync2, readFileSync as readFileSync7, realpathSync as realpathSync4, renameSync as renameSync3, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "fs";
+import { accessSync, constants as constants2, existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync7, realpathSync as realpathSync4, renameSync as renameSync3, rmSync as rmSync5, writeFileSync as writeFileSync5 } from "fs";
 import { dirname as dirname3, join as join9 } from "path";
 var LOCK = ".stemma/write.lock";
 var JOURNAL = ".stemma/journal.json";
@@ -142696,6 +142729,27 @@ class CatalogSaveRefused extends Error {
 
 class MigrationInterrupted extends StaleInput {
 }
+
+class MigrationStorageError extends Error {
+  code;
+  precheck;
+  path;
+  constructor(code, message, options) {
+    super(message);
+    this.code = code;
+    this.precheck = options?.precheck === true;
+    if (options?.path !== undefined)
+      this.path = options.path;
+  }
+}
+
+class ProjectConvertedRetry extends Error {
+}
+var STORAGE_FAULT_CODES = new Set(["ENOSPC", "EDQUOT", "EROFS", "EACCES", "EPERM"]);
+var storageFaultCode = (error) => {
+  const code = error?.code;
+  return code && STORAGE_FAULT_CODES.has(code) ? code : undefined;
+};
 var running = (pid) => {
   try {
     process.kill(pid, 0);
@@ -142722,7 +142776,7 @@ function createLock(path) {
         throw gone;
       holder = 0;
     }
-    if (existsSync4(path)) {
+    if (existsSync5(path)) {
       if (!Number.isInteger(holder) || holder <= 0 || running(holder))
         throw new ProjectBusy(LOCK);
       rmSync5(path, { force: true });
@@ -142738,33 +142792,54 @@ function createLock(path) {
 }
 function acquire(root) {
   const path = safeTarget(root, LOCK);
-  mkdirSync2(dirname3(path), { recursive: true });
   const key = keyOf(root);
   const times = held.get(key) ?? 0;
-  if (times === 0)
-    createLock(path);
+  try {
+    mkdirSync2(dirname3(path), { recursive: true });
+    if (times === 0)
+      createLock(path);
+  } catch (error) {
+    const code = storageFaultCode(error);
+    if (code)
+      throw new MigrationStorageError(code, error instanceof Error ? error.message : String(error));
+    throw error;
+  }
   held.set(key, times + 1);
-  return () => {
-    const left = held.get(key) - 1;
-    if (left > 0)
-      held.set(key, left);
-    else {
-      held.delete(key);
-      rmSync5(path, { force: true });
+  return {
+    outermost: times === 0,
+    release: () => {
+      const left = held.get(key) - 1;
+      if (left > 0)
+        held.set(key, left);
+      else {
+        held.delete(key);
+        rmSync5(path, { force: true });
+      }
     }
   };
 }
 function pruneUndoneMigration(root) {
-  if (!existsSync4(join9(root, PENDING)))
+  if (!existsSync5(join9(root, PENDING)))
     return;
   if (listCatalogFiles(root).length === 0)
     catalogCheckout(root, [], true);
 }
 function withWriteLock(root, work) {
-  const release = acquire(root);
+  const { release, outermost } = acquire(root);
   try {
     finishInterrupted(root);
     pruneUndoneMigration(root);
+    if (!outermost || !beforeProjectWriteRestart)
+      return work();
+    canRestartOnConvert += 1;
+    try {
+      return work();
+    } catch (error) {
+      if (!(error instanceof ProjectConvertedRetry))
+        throw error;
+    } finally {
+      canRestartOnConvert -= 1;
+    }
     return work();
   } finally {
     release();
@@ -142777,7 +142852,7 @@ function assertWriteLock(root, path) {
 var writable = (path) => path === "stemma.json" || path === "rules.md" || path === ".gitattributes" || Boolean(segmentHash(path)) || /^(?:records\/[a-z-]+\/[0-9a-z-]+\.json|manuscript\/[0-9a-z-]+\.md|sources\/[a-z0-9][a-z0-9-]{0,79}\/(?:source\.md|text\.md|(?:pages\/p|sections\/s)\d{4,}\.md))$/.test(path);
 var HASH2 = /^[0-9a-f]{64}$/;
 var removable = (path) => /^records\/.+\.json$/.test(path) || PART_FILE.test(path);
-var migrationTarget = (path) => Boolean(segmentHash(path)) || path === ".gitattributes" || /^sources\/[a-z0-9][a-z0-9-]{0,79}\/(?:source|text)\.md$/.test(path);
+var migrationTarget = (path) => Boolean(segmentHash(path)) || path === ".gitattributes" || path === "stemma.json" || /^sources\/[a-z0-9][a-z0-9-]{0,79}\/(?:source|text)\.md$/.test(path);
 function validMigration(plan) {
   return Boolean(plan.origin?.head && validPending({ ...plan.origin, add: [] }) && HASH2.test(plan.digest)) && Array.isArray(plan.publish) && plan.publish.length > 0 && plan.publish.every((file) => migrationTarget(file.path) && HASH2.test(file.after) && (file.before === undefined || HASH2.test(file.before))) && Array.isArray(plan.remove) && plan.remove.every((file) => removable(file.path) && HASH2.test(file.before));
 }
@@ -142787,7 +142862,7 @@ function finishJournal(root) {
 }
 function fileHash(root, path) {
   const file = safeTarget(root, path);
-  return existsSync4(file) ? sha256(readFileSync7(file)) : undefined;
+  return existsSync5(file) ? sha256(readFileSync7(file)) : undefined;
 }
 function moveMigration(root, token, plan) {
   const origin = pendingOrigin(root);
@@ -142814,43 +142889,51 @@ function moveMigration(root, token, plan) {
       throw new MigrationInterrupted(error.message);
     throw error;
   }
+  checkMigrationGitOperation(root);
   const additions = plan.publish.filter((file) => !file.before).map((file) => file.path);
   checkMigrationIgnores(root, additions);
   checkMigrationSparseOutputs(root, additions);
-  for (const { path, after } of plan.publish) {
-    if (fileHash(root, path) === after)
-      continue;
-    const target = safeTarget(root, path);
-    mkdirSync2(dirname3(target), { recursive: true });
-    renameSync3(safeTarget(root, staged(path)), target);
-  }
-  for (const { path, after } of plan.publish) {
-    if (fileHash(root, path) !== after)
-      throw new StaleInput(path);
-  }
-  for (const { path, before } of plan.remove) {
-    const current = fileHash(root, path);
-    if (current === undefined)
-      continue;
-    if (current !== before)
-      throw new StaleInput(path);
-    rmSync5(safeTarget(root, path));
-  }
-  recordPendingSave(root, {
-    ...plan.origin,
-    migration: plan.digest,
-    add: plan.publish.filter((file) => segmentHash(file.path)).map((file) => file.path)
-  });
-  writeProjectFile(root, MIGRATION_RECEIPT, `${JSON.stringify(plan)}
+  try {
+    for (const { path, after } of plan.publish) {
+      if (fileHash(root, path) === after)
+        continue;
+      const target = safeTarget(root, path);
+      mkdirSync2(dirname3(target), { recursive: true });
+      renameSync3(safeTarget(root, staged(path)), target);
+    }
+    for (const { path, after } of plan.publish) {
+      if (fileHash(root, path) !== after)
+        throw new StaleInput(path);
+    }
+    for (const { path, before } of plan.remove) {
+      const current = fileHash(root, path);
+      if (current === undefined)
+        continue;
+      if (current !== before)
+        throw new StaleInput(path);
+      rmSync5(safeTarget(root, path));
+    }
+    recordPendingSave(root, {
+      ...plan.origin,
+      migration: plan.digest,
+      add: plan.publish.filter((file) => segmentHash(file.path)).map((file) => file.path)
+    });
+    writeProjectFile(root, MIGRATION_RECEIPT, `${JSON.stringify(plan)}
 `);
-  finishJournal(root);
+    finishJournal(root);
+  } catch (error) {
+    const code = storageFaultCode(error);
+    if (code)
+      throw new MigrationStorageError(code, error instanceof Error ? error.message : String(error));
+    throw error;
+  }
 }
 function move(root, journal) {
   if (journal.migration)
     return moveMigration(root, journal.token, journal.migration);
   for (const file of journal.files) {
     const staged = safeTarget(root, `${STAGING}/${journal.token}/${file}`);
-    if (!existsSync4(staged))
+    if (!existsSync5(staged))
       continue;
     const target = safeTarget(root, file);
     mkdirSync2(dirname3(target), { recursive: true });
@@ -142862,7 +142945,7 @@ function move(root, journal) {
 }
 function finishInterrupted(root) {
   const path = safeTarget(root, JOURNAL);
-  if (!existsSync4(path)) {
+  if (!existsSync5(path)) {
     rmSync5(join9(root, STAGING), { recursive: true, force: true });
     return;
   }
@@ -142876,9 +142959,25 @@ function finishInterrupted(root) {
     throw new UnsafePath(JOURNAL);
   move(root, journal);
 }
-var writeInterrupted = (root) => existsSync4(join9(root, JOURNAL));
+var writeInterrupted = (root) => existsSync5(join9(root, JOURNAL));
 var LEGACY_RECORD = /^records\/[a-z-]+\/[0-9a-z-]+\.json$/;
 var PART_FILE = /^sources\/([a-z0-9][a-z0-9-]{0,79})\/(?:pages\/p|sections\/s)\d{4,}\.md$/;
+var CONTENT_PATH = /^(?:(?:records|sources|manuscript)\/|(?:stemma\.json|rules\.md)$)/;
+var beforeProjectWriteHook;
+var beforeProjectWriteRestart = false;
+var canRestartOnConvert = 0;
+var activeMigrations = new Map;
+function runBeforeProjectWrite(root) {
+  if (!beforeProjectWriteHook)
+    return;
+  const result = beforeProjectWriteHook(root);
+  if (result?.migrationDigest) {
+    activeMigrations.set(keyOf(root), result.migrationDigest);
+    if (canRestartOnConvert > 0)
+      throw new ProjectConvertedRetry;
+  }
+  return result;
+}
 function catalogSaveFiles(root, records, options) {
   const catalog = listCatalogFiles(root);
   const { expectation, tree } = catalogCheckout(root, catalog);
@@ -142901,6 +143000,30 @@ function catalogSaveFiles(root, records, options) {
 }
 function writeStaged(root, files, replacing) {
   assertWriteLock(root, files[0]?.path ?? JOURNAL);
+  const converted = files.some((file) => CONTENT_PATH.test(file.path) || Boolean(segmentHash(file.path))) ? runBeforeProjectWrite(root) : undefined;
+  if (converted) {
+    const nextReplacing = new Map(replacing);
+    for (const [path, bytes] of replacing) {
+      if (LEGACY_RECORD.test(path)) {
+        nextReplacing.set(path, Buffer.from(Buffer.from(bytes).toString("utf8").replace(/\r\n/g, `
+`)));
+      }
+    }
+    if (converted.settingsBumped && files.some((file) => file.path === "stemma.json")) {
+      const expectedBefore = nextReplacing.get("stemma.json");
+      if (!expectedBefore || !Buffer.from(expectedBefore).equals(converted.settingsBumped.before)) {
+        throw new StaleInput("stemma.json");
+      }
+      nextReplacing.set("stemma.json", converted.settingsBumped.after);
+      files = files.map((file) => {
+        if (file.path !== "stemma.json")
+          return file;
+        const parsed = parseJson(file.text).value;
+        return isObject2(parsed) ? { ...file, text: canonical({ ...parsed, format: CATALOG_PROJECT_FORMAT }) } : file;
+      });
+    }
+    replacing = nextReplacing;
+  }
   const records = files.filter((file) => LEGACY_RECORD.test(file.path));
   const segments = records.length > 0 ? catalogSaveFiles(root, records, { replacing }) : undefined;
   if (segments)
@@ -142909,7 +143032,7 @@ function writeStaged(root, files, replacing) {
   const origin = add.length > 0 ? pendingOrigin(root) : undefined;
   if (add.length > 0) {
     const attributes = safeTarget(root, ".gitattributes");
-    const before = existsSync4(attributes) ? readFileSync7(attributes) : undefined;
+    const before = existsSync5(attributes) ? readFileSync7(attributes) : undefined;
     const text = before?.toString() ?? "";
     if (!text.split(/\r?\n/).includes("catalog/seg-*.jsonl text eol=lf")) {
       files = [...files, { path: ".gitattributes", text: `${text}${text && !text.endsWith(`
@@ -142922,11 +143045,10 @@ function writeStaged(root, files, replacing) {
   }
   for (const file of files) {
     const part = PART_FILE.exec(file.path);
-    if (part && existsSync4(safeTarget(root, `sources/${part[1]}/text.md`))) {
+    if (part && existsSync5(safeTarget(root, `sources/${part[1]}/text.md`))) {
       throw new UnsafePath(`${file.path} is a part file, and this source is already stored as text.md.`);
     }
   }
-  const token = randomToken();
   for (const { path, text } of files) {
     if (!writable(path))
       throw new UnsafePath(path);
@@ -142936,20 +143058,37 @@ function writeStaged(root, files, replacing) {
     const target = safeTarget(root, path);
     const before = replacing.get(path);
     if (before === undefined) {
-      if (existsSync4(target))
+      if (existsSync5(target))
         throw new UnsafePath(`${path} already exists`);
-    } else if (!existsSync4(target) || !readFileSync7(target).equals(before))
+    } else if (!existsSync5(target) || !readFileSync7(target).equals(before))
       throw new StaleInput(path);
+    checkWritableDirectory(dirname3(target));
+    if (process.platform === "win32" && existsSync5(target))
+      accessSync(target, constants2.W_OK);
+  }
+  const token = randomToken();
+  for (const { path, text } of files) {
     writeProjectFile(root, `${STAGING}/${token}/${path}`, text);
   }
+  const migrationDigest = activeMigrations.get(keyOf(root));
   const journal = {
     token,
     files: files.map((file) => file.path),
-    ...origin ? { pending: { ...origin, add } } : {}
+    ...origin ? { pending: { ...origin, ...migrationDigest ? { migration: migrationDigest } : {}, add } } : {}
   };
   writeProjectFile(root, JOURNAL, `${JSON.stringify(journal)}
 `);
   move(root, journal);
+}
+function checkWritableDirectory(directory) {
+  let current = directory;
+  while (!existsSync5(current)) {
+    const parent = dirname3(current);
+    if (parent === current)
+      break;
+    current = parent;
+  }
+  accessSync(current, constants2.W_OK | constants2.X_OK);
 }
 // packages/workspace/src/fetch.ts
 var FETCH_LIMITS = { bytes: 200 * 1024 * 1024, milliseconds: 300000, redirects: 5 };
@@ -143049,7 +143188,7 @@ var kind = (path) => {
 function readReport(root) {
   const path = "report/report.json";
   const directory = kind(join10(root, "report"));
-  if (directory === "missing" || !existsSync5(join10(root, path)))
+  if (directory === "missing" || !existsSync6(join10(root, path)))
     return;
   if (directory !== "directory")
     return { spec: { path }, problem: "report is not a plain directory, so nothing in it is read." };
@@ -143097,7 +143236,7 @@ function readProject(root) {
     asset: (path) => readAsset(root, path),
     documents: (patterns) => readDocuments(root, patterns)
   };
-  if (existsSync5(join10(root, "rules.md")))
+  if (existsSync6(join10(root, "rules.md")))
     content.rules = sourceFile(root, "rules.md");
   const report = readReport(root);
   if (report)
@@ -143112,11 +143251,11 @@ var inside = (root, path) => {
   return rel === "" || !isAbsolute2(rel) && rel !== ".." && !rel.startsWith(`..${sep3}`);
 };
 function safeTarget(root, path) {
-  const full = resolve2(root, path);
+  const full = resolve3(root, path);
   if (!inside(root, full))
     throw new UnsafePath(path);
   let parent = dirname4(full);
-  while (!existsSync5(parent))
+  while (!existsSync6(parent))
     parent = dirname4(parent);
   if (!inside(realpathSync5.native(root), realpathSync5.native(parent)))
     throw new UnsafePath(path);
@@ -143131,15 +143270,22 @@ function safeTarget(root, path) {
 }
 var PROJECT_CONTENT_PATH = /^(?:(?:records|sources|manuscript)\/|(?:stemma\.json|rules\.md)$)/;
 function writeProjectFile(root, path, text) {
-  if (LEGACY_RECORD.test(path)) {
+  const isProjectContent = PROJECT_CONTENT_PATH.test(path) || Boolean(segmentHash(path));
+  if (isProjectContent) {
     assertWriteLock(root, path);
+    const converted = runBeforeProjectWrite(root);
+    if (path === "stemma.json" && converted?.settingsBumped) {
+      const parsed = parseJson(text).value;
+      if (isObject2(parsed))
+        text = canonical({ ...parsed, format: CATALOG_PROJECT_FORMAT });
+    }
+  }
+  if (LEGACY_RECORD.test(path)) {
     const segments = catalogSaveFiles(root, [{ path, text }]);
     if (segments)
       return writeStaged(root, segments, new Map);
   }
   const full = safeTarget(root, path);
-  if (PROJECT_CONTENT_PATH.test(path) || segmentHash(path))
-    assertWriteLock(root, path);
   mkdirSync3(dirname4(full), { recursive: true });
   const temporary = `${full}.${randomBytes(6).toString("hex")}.tmp`;
   try {
@@ -143158,7 +143304,7 @@ var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.30",
+  version: "0.0.31",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",
@@ -143192,6 +143338,7 @@ class CommandError extends Error {
     this.paths = paths;
   }
 }
+var autoConvertAttempted = new Set;
 function openCorpus(root) {
   if (writeInterrupted(root))
     withWriteLock(root, () => {});
