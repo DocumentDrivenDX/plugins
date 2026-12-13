@@ -18932,60 +18932,6 @@ var require_citeproc_commonjs = __commonJS(function(exports, module) {
   module.exports = CSL;
 });
 
-// packages/records/src/documents.ts
-function segmentsOf(value) {
-  if (value === "" || value.includes("\\") || value.includes("\x00") || value.startsWith("/") || /^[A-Za-z]:/.test(value))
-    return;
-  const parts = value.split("/");
-  let up = 0;
-  while (parts[up] === "..")
-    up++;
-  const rest = parts.slice(up);
-  if (rest.length === 0 || rest.some((p) => p === "" || p === "." || p === ".."))
-    return;
-  return parts;
-}
-var GLOB = /[*?[\]{}]/;
-var isDocumentPath = (value) => segmentsOf(value) !== undefined && !GLOB.test(value);
-function isDocumentPattern(value) {
-  const parts = segmentsOf(value);
-  return parts !== undefined && !/[[\]{}]/.test(value) && parts.every((p) => p === "**" || !p.includes("**"));
-}
-function patternBase(pattern) {
-  const parts = pattern.split("/");
-  const base = [];
-  for (const part of parts.slice(0, -1)) {
-    if (GLOB.test(part))
-      break;
-    base.push(part);
-  }
-  return base;
-}
-var escape = (text) => text.replace(/[.+^$()|\\/]/g, "\\$&");
-function segmentSource(segment) {
-  const lead = segment.startsWith(".") ? "" : "(?!\\.)";
-  return lead + segment.split("").map((c) => c === "*" ? "[^/]*" : c === "?" ? "[^/]" : escape(c)).join("");
-}
-var compiled = new Map;
-function patternMatches(pattern, path) {
-  let regex = compiled.get(pattern);
-  if (!regex) {
-    const parts = pattern.split("/");
-    let source = "";
-    parts.forEach((part, i) => {
-      const last = i === parts.length - 1;
-      if (part === "**")
-        source += last ? "(?:(?!\\.)[^/]+(?:/(?!\\.)[^/]+)*)?" : "(?:(?!\\.)[^/]+/)*";
-      else
-        source += segmentSource(part) + (last ? "" : "/");
-    });
-    regex = new RegExp(`^${source}$`);
-    compiled.set(pattern, regex);
-  }
-  return regex.test(path);
-}
-var documentPatterns = (settings) => settings !== null && typeof settings === "object" && Array.isArray(settings.documents) ? settings.documents.filter((p) => typeof p === "string" && isDocumentPattern(p)) : [];
-
 // packages/records/src/json.ts
 import { createHash } from "crypto";
 
@@ -19301,6 +19247,353 @@ var SOURCE_BINDING_FIELDS = [
   "locator_label"
 ];
 
+// packages/records/src/catalog.ts
+var LINE_CAP = 50331648;
+var HEX = /^[0-9a-f]{64}$/;
+var SEGMENT = /^catalog\/seg-([0-9a-f]{64})\.jsonl$/;
+var isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+function compact(value) {
+  if (value === null || value === undefined)
+    throw new Error("null is not allowed in a catalog line");
+  if (typeof value === "string" || typeof value === "boolean" || typeof value === "number")
+    return JSON.stringify(value);
+  if (Array.isArray(value))
+    return `[${value.map(compact).join(",")}]`;
+  const object = value;
+  const keys = Object.keys(object).filter((key) => object[key] !== undefined).sort(compareCodePoints);
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${compact(object[key])}`).join(",")}}`;
+}
+function lineDigest(fields) {
+  const copy = { ...fields };
+  delete copy.digest;
+  return sha256(compact(copy));
+}
+function encodeLine(fields) {
+  const digest = lineDigest(fields);
+  return { digest, text: `${compact({ ...fields, digest })}
+` };
+}
+var segmentHash = (path) => SEGMENT.exec(path)?.[1];
+function catalogFilesOf(files) {
+  return files.some((file) => SEGMENT.test(file.path));
+}
+function readCatalog(files, expected) {
+  const disk = new Set(files.map((file) => file.path));
+  const want = expected && new Set(expected);
+  const problems = [];
+  const lines = [];
+  for (const path of want ?? []) {
+    if (!disk.has(path))
+      problems.push({ path, detail: "The expected segment is missing." });
+  }
+  for (const file of files) {
+    if (want && !want.has(file.path)) {
+      problems.push({ path: file.path, detail: "This path is outside HEAD and the pending saves on this branch." });
+      continue;
+    }
+    if (!file.bytes) {
+      problems.push({ path: file.path, detail: "The segment could not be opened." });
+      continue;
+    }
+    const parsed = segmentLines(file.path, file.bytes);
+    problems.push(...parsed.problems);
+    lines.push(...parsed.lines);
+  }
+  const invalid = new Set(problems.flatMap((problem) => problem.id ? [problem.id] : []));
+  const heads = [];
+  for (const [id, group] of versionsById(lines)) {
+    const problem = linkProblem(group);
+    if (problem)
+      problems.push({ path: group[0].path, id, detail: problem });
+    else if (!invalid.has(id))
+      heads.push(...currentHeads(group));
+  }
+  return { problems, lines, heads };
+}
+function segmentLines(path, bytes) {
+  const badSegment = (detail) => ({ lines: [], problems: [{ path, detail }] });
+  const hash = segmentHash(path);
+  if (!hash || bytes.length > LINE_CAP || sha256(bytes) !== hash)
+    return badSegment("The segment's name, size or bytes are invalid.");
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return badSegment("The segment is not UTF-8.");
+  }
+  if (!text.endsWith(`
+`) || text.startsWith("\uFEFF"))
+    return badSegment("The segment must end in LF and start without a BOM.");
+  const rows = text.slice(0, -1).split(`
+`);
+  const lines = [];
+  const problems = [];
+  for (const [index, text] of rows.entries()) {
+    const row = index + 1;
+    const parsed = parseLine(text, path, row);
+    if ("detail" in parsed)
+      problems.push(parsed);
+    else
+      lines.push(parsed);
+  }
+  return { lines, problems };
+}
+function parseLine(text, path, row) {
+  const bad = { path: `${path}:${row}`, detail: "This catalog line is invalid." };
+  let value;
+  let forbidden;
+  try {
+    ({ value, forbidden } = parseJson(text));
+  } catch (error) {
+    if (error instanceof JsonUnreadable)
+      return bad;
+    throw error;
+  }
+  if (forbidden.length > 0 || !isObject(value))
+    return bad;
+  if (typeof value.id === "string" && value.id)
+    bad.id = value.id;
+  const prev = value.prev === undefined ? [] : value.prev;
+  if (value.op !== "put" || typeof value.id !== "string" || value.id === "" || !Array.isArray(prev))
+    return bad;
+  if (!isObject(value.body) || value.body.id !== value.id || typeof value.body.kind !== "string" || value.body.kind === "")
+    return bad;
+  if (prev.some((digest) => typeof digest !== "string" || !HEX.test(digest)) || new Set(prev).size !== prev.length)
+    return bad;
+  const listed = prev.map(String);
+  if ([...listed].sort(compareCodePoints).join() !== listed.join())
+    return bad;
+  const afterRaw = value.after_revert === undefined ? [] : value.after_revert;
+  if (!Array.isArray(afterRaw) || afterRaw.some((digest) => typeof digest !== "string" || !HEX.test(digest)) || new Set(afterRaw).size !== afterRaw.length)
+    return bad;
+  const after = afterRaw.map(String);
+  if ([...after].sort(compareCodePoints).join() !== after.join())
+    return bad;
+  const keys = Object.keys(value).sort(compareCodePoints);
+  const allowed = ["body", "digest", "id", "op", ...after.length > 0 ? ["after_revert"] : [], ...listed.length > 0 ? ["prev"] : []].sort(compareCodePoints);
+  if (keys.join() !== allowed.join())
+    return bad;
+  const fields = {
+    op: "put",
+    id: value.id,
+    body: value.body,
+    ...after.length > 0 ? { after_revert: after } : {},
+    ...listed.length > 0 ? { prev: listed } : {}
+  };
+  let digest = "";
+  try {
+    digest = lineDigest(fields);
+    if (compact(value) !== text)
+      return bad;
+  } catch {
+    return bad;
+  }
+  if (value.digest !== digest)
+    return bad;
+  return { path, row, id: value.id, digest, line: sha256(text), prev: listed, after, body: value.body };
+}
+function versionsById(lines) {
+  const versions = new Map;
+  for (const line of lines) {
+    const group = versions.get(line.id) ?? [];
+    group.push(line);
+    versions.set(line.id, group);
+  }
+  return versions;
+}
+function currentHeads(lines) {
+  const unique = new Map(lines.map((line) => [line.digest, line]));
+  const superseded = new Set([...unique.values()].flatMap((line) => line.prev));
+  return [...unique.values()].filter((line) => !superseded.has(line.digest));
+}
+function linkProblem(lines) {
+  const known = new Map(lines.map((line) => [line.digest, line.prev.length]));
+  const children = new Map;
+  const roots = [];
+  const once = new Map(lines.map((line) => [line.digest, line]));
+  for (const line of once.values()) {
+    if (line.prev.length === 0)
+      roots.push(line.digest);
+    for (const prev of line.prev) {
+      if (!known.has(prev))
+        return `The earlier version ${prev} of ${line.id} is missing or belongs to another record.`;
+      const also = children.get(prev) ?? [];
+      also.push(line.digest);
+      children.set(prev, also);
+    }
+  }
+  for (const root of roots) {
+    for (const child of children.get(root) ?? []) {
+      const left = known.get(child) - 1;
+      known.set(child, left);
+      if (left === 0)
+        roots.push(child);
+    }
+  }
+  if (roots.length !== known.size)
+    return "The catalog links form a cycle.";
+}
+function reachesVersion(start, target, versions) {
+  const seen = new Set;
+  const stack = [start];
+  while (stack.length > 0) {
+    const digest = stack.pop();
+    if (seen.has(digest))
+      continue;
+    seen.add(digest);
+    const line = versions.get(digest);
+    if (!line || line.after.includes(target))
+      continue;
+    if (digest === target)
+      return true;
+    stack.push(...line.prev);
+  }
+  return false;
+}
+function revertedHeads(lines, heads, reverted) {
+  const versions = new Map(lines.map((line) => [line.digest, line]));
+  const byId = versionsById(heads);
+  const findings = [];
+  for (const line of versions.values()) {
+    const reverts = reverted.get(line.line);
+    if (!reverts)
+      continue;
+    for (const head of byId.get(line.id) ?? []) {
+      if (!reachesVersion(head.digest, line.digest, versions))
+        continue;
+      for (const revert of reverts)
+        findings.push({
+          id: line.id,
+          digest: line.digest,
+          line: line.line,
+          head: head.digest,
+          path: `${line.path}:${line.row}`,
+          revert
+        });
+    }
+  }
+  return findings;
+}
+function headPath(body) {
+  const kind = String(body.kind);
+  const id = String(body.id);
+  return Object.hasOwn(KINDS, kind) && kind !== "source_text" ? recordPath(kind, id) : `records/unknown/${id}.json`;
+}
+function pack(lines) {
+  const ordered = lines.sort((a, b) => compareCodePoints(a.digest, b.digest));
+  const files = [];
+  let text = "";
+  let size = 0;
+  const flush = () => {
+    if (text === "")
+      return;
+    files.push({ path: `catalog/seg-${sha256(text)}.jsonl`, text });
+    text = "";
+    size = 0;
+  };
+  for (const line of ordered) {
+    const bytes = Buffer.byteLength(line.text);
+    if (bytes > LINE_CAP)
+      throw new Error("line_too_large");
+    if (size + bytes > LINE_CAP)
+      flush();
+    text += line.text;
+    size += bytes;
+  }
+  flush();
+  return files;
+}
+function putLine(body, prev, after = []) {
+  const fields = { body, id: body.id, op: "put" };
+  if (after.length > 0)
+    fields.after_revert = [...after].sort(compareCodePoints);
+  if (prev.length > 0)
+    fields.prev = [...prev].sort(compareCodePoints);
+  return encodeLine(fields);
+}
+function nextCatalogSave(existing, records, expected, options = {}) {
+  const read = readCatalog(existing, expected);
+  if (read.problems.length > 0) {
+    const { path, detail } = read.problems[0];
+    throw new Error(`The catalog is incomplete at ${path}. ${detail}`);
+  }
+  const heads = versionsById(read.heads);
+  const lines = [];
+  const saved = new Set;
+  for (const record of records) {
+    const { value, forbidden } = parseJson(record.text);
+    if (forbidden.length > 0 || !isObject(value) || typeof value.id !== "string" || typeof value.kind !== "string" || headPath(value) !== record.path) {
+      throw new Error("A catalog line needs a record object whose ID and kind match its logical path.");
+    }
+    const current = heads.get(value.id) ?? [];
+    if (saved.has(value.id) || current.length > 1 && !options.keep) {
+      throw new Error(`There is more than one version for ${value.id}. Inspect the heads and choose one with record edit --keep.`);
+    }
+    if (options.replacing) {
+      const before = options.replacing.get(record.path);
+      if (!before && current.length > 0 || before && (!current[0] || !Buffer.from(canonical(current[0].body)).equals(before))) {
+        throw new Error(`${record.path} changed since the request was read, or already exists.`);
+      }
+    }
+    lines.push(putLine(value, current.map((head) => head.digest), options.afterRevert?.get(value.id)));
+    saved.add(value.id);
+  }
+  return pack(lines);
+}
+// packages/records/src/documents.ts
+function segmentsOf(value) {
+  if (value === "" || value.includes("\\") || value.includes("\x00") || value.startsWith("/") || /^[A-Za-z]:/.test(value))
+    return;
+  const parts = value.split("/");
+  let up = 0;
+  while (parts[up] === "..")
+    up++;
+  const rest = parts.slice(up);
+  if (rest.length === 0 || rest.some((p) => p === "" || p === "." || p === ".."))
+    return;
+  return parts;
+}
+var GLOB = /[*?[\]{}]/;
+var isDocumentPath = (value) => segmentsOf(value) !== undefined && !GLOB.test(value);
+function isDocumentPattern(value) {
+  const parts = segmentsOf(value);
+  return parts !== undefined && !/[[\]{}]/.test(value) && parts.every((p) => p === "**" || !p.includes("**"));
+}
+function patternBase(pattern) {
+  const parts = pattern.split("/");
+  const base = [];
+  for (const part of parts.slice(0, -1)) {
+    if (GLOB.test(part))
+      break;
+    base.push(part);
+  }
+  return base;
+}
+var escape = (text) => text.replace(/[.+^$()|\\/]/g, "\\$&");
+function segmentSource(segment) {
+  const lead = segment.startsWith(".") ? "" : "(?!\\.)";
+  return lead + segment.split("").map((c) => c === "*" ? "[^/]*" : c === "?" ? "[^/]" : escape(c)).join("");
+}
+var compiled = new Map;
+function patternMatches(pattern, path) {
+  let regex = compiled.get(pattern);
+  if (!regex) {
+    const parts = pattern.split("/");
+    let source = "";
+    parts.forEach((part, i) => {
+      const last = i === parts.length - 1;
+      if (part === "**")
+        source += last ? "(?:(?!\\.)[^/]+(?:/(?!\\.)[^/]+)*)?" : "(?:(?!\\.)[^/]+/)*";
+      else
+        source += segmentSource(part) + (last ? "" : "/");
+    });
+    regex = new RegExp(`^${source}$`);
+    compiled.set(pattern, regex);
+  }
+  return regex.test(path);
+}
+var documentPatterns = (settings) => settings !== null && typeof settings === "object" && Array.isArray(settings.documents) ? settings.documents.filter((p) => typeof p === "string" && isDocumentPattern(p)) : [];
+
 // packages/records/src/recent.ts
 var SOURCE_TEXT_KEPT = { partBytes: 48000000, viewCharacters: 40000000 };
 var COLLECT_EVERY = 64000000;
@@ -19561,6 +19854,29 @@ function noteMarks(blocks) {
   return { markers, notes };
 }
 var partFile = (paged, index) => `${paged ? "pages/p" : "sections/s"}${String(index).padStart(4, "0")}.md`;
+var partMarker = (index) => `<!-- stemma:part ${index} -->
+`;
+function readMarkedSlices(text, parts) {
+  const normal = Buffer.from(text.replace(/\r\n/g, `
+`), "utf8");
+  let offset = 0;
+  const slices = [];
+  for (const part of parts) {
+    const marker = Buffer.from(partMarker(part.index), "utf8");
+    if (offset + marker.length > normal.length || !normal.subarray(offset, offset + marker.length).equals(marker)) {
+      return { problem: `index ${part.index} does not start at its marker` };
+    }
+    offset += marker.length;
+    if (!Number.isSafeInteger(part.bytes) || part.bytes < 0 || offset + part.bytes > normal.length) {
+      return { problem: `index ${part.index} is cut short` };
+    }
+    slices.push(normal.subarray(offset, offset + part.bytes).toString("utf8"));
+    offset += part.bytes;
+  }
+  if (offset !== normal.length)
+    return { problem: "bytes follow the last slice" };
+  return { slices };
+}
 var SOURCE_DIRECTORY_NAME = /^[a-z0-9][a-z0-9-]{0,79}$/;
 
 // packages/records/src/csl-terms.ts
@@ -23870,6 +24186,9 @@ var TYPES = {
     sha256: {
       type: "string",
       required: true
+    },
+    bytes: {
+      type: "integer"
     }
   },
   SourceText: {
@@ -25692,7 +26011,7 @@ var REFERENCES = {
 };
 
 // packages/records/src/validate.ts
-var isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var isObject2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 var invalid = (code, field) => ({ reason: "record_invalid", code, field });
 var unnamed = (code, field) => ({ reason: "csl_term", code, field });
 var LOCATOR_TYPES = new Set(["Locator", "Extent"]);
@@ -25710,7 +26029,7 @@ function checkScalar(value, spec, name, field, problems) {
     problems.push(invalid("bad_digest", field));
 }
 function checkShape(typeName, value, field, refPath, problems, references) {
-  if (!isObject(value)) {
+  if (!isObject2(value)) {
     problems.push(invalid("not_an_object", field));
     return;
   }
@@ -25757,7 +26076,7 @@ function duplicates(list, property, field, problems) {
     return;
   const seen = new Set;
   list.forEach((item, i) => {
-    const name = isObject(item) ? item[property] : undefined;
+    const name = isObject2(item) ? item[property] : undefined;
     if (typeof name !== "string")
       return;
     if (seen.has(name))
@@ -25768,7 +26087,7 @@ function duplicates(list, property, field, problems) {
 function cslRules(record, problems) {
   const { type } = record;
   if (typeof type === "string" && !CSL_TYPES.has(type)) {
-    const kept = Array.isArray(record.legacy) && record.legacy.some((e) => isObject(e) && typeof e.native_type === "string" && e.native_type.trim().toLowerCase() === type.toLowerCase());
+    const kept = Array.isArray(record.legacy) && record.legacy.some((e) => isObject2(e) && typeof e.native_type === "string" && e.native_type.trim().toLowerCase() === type.toLowerCase());
     if (!kept)
       problems.push(unnamed("unknown_csl_type", "/type"));
   }
@@ -25780,7 +26099,7 @@ function cslRules(record, problems) {
     if (!Array.isArray(entries))
       continue;
     entries.forEach((entry, i) => {
-      const name = isObject(entry) ? entry[property] : undefined;
+      const name = isObject2(entry) ? entry[property] : undefined;
       if (typeof name === "string" && !known(name))
         problems.push(unnamed(code, `/${list}/${i}/${property}`));
     });
@@ -25821,7 +26140,7 @@ function supportRules(record, problems) {
     if (record[name] === "")
       problems.push(invalid("empty_value", `/${name}`));
   }
-  if (isObject(record.checked) && isObject(record.checked.by) && typeof record.checked.by.kind === "string" && record.checked.by.kind !== "model") {
+  if (isObject2(record.checked) && isObject2(record.checked.by) && typeof record.checked.by.kind === "string" && record.checked.by.kind !== "model") {
     problems.push(invalid("support_not_by_model", "/checked/by/kind"));
   }
   for (const { code, field } of supportVerdictProblems(record, record.passage_text))
@@ -25841,7 +26160,7 @@ function linkIds(entries, field, problems) {
   if (!Array.isArray(entries))
     return;
   entries.forEach((entry, i) => {
-    if (isObject(entry) && typeof entry.lid === "string" && !/^[0-9a-z]{1,32}$/.test(entry.lid)) {
+    if (isObject2(entry) && typeof entry.lid === "string" && !/^[0-9a-z]{1,32}$/.test(entry.lid)) {
       problems.push(invalid("bad_link_id", `${field}/${i}/lid`));
     }
   });
@@ -25867,7 +26186,7 @@ function inferenceRules(record, problems) {
   }
 }
 function constructRules(record, problems) {
-  if (isObject(record.label) && blank(record.label.value))
+  if (isObject2(record.label) && blank(record.label.value))
     problems.push(invalid("empty_value", "/label/value"));
   repeated(record.originators, "/originators", problems);
   repeated(record.chapters, "/chapters", problems);
@@ -25875,7 +26194,7 @@ function constructRules(record, problems) {
   if (!Array.isArray(record.relations))
     return;
   record.relations.forEach((entry, i) => {
-    if (!isObject(entry))
+    if (!isObject2(entry))
       return;
     if (blank(entry.type))
       problems.push(invalid("empty_value", `/relations/${i}/type`));
@@ -25910,7 +26229,7 @@ function voiceRules(record, problems) {
     return;
   duplicates(record.entries, "lid", "/entries", problems);
   record.entries.forEach((entry, i) => {
-    if (!isObject(entry))
+    if (!isObject2(entry))
       return;
     if (blank(entry.text))
       problems.push(invalid("empty_value", `/entries/${i}/text`));
@@ -25935,7 +26254,7 @@ function choiceRules(record, problems) {
     if (oneOf.every((name) => record[name] === undefined))
       problems.push(invalid("missing_field", `/${oneOf[0]}`));
   }
-  if (isObject(record.chosen) && isObject(record.chosen.by) && ["model", "software"].includes(String(record.chosen.by.kind))) {
+  if (isObject2(record.chosen) && isObject2(record.chosen.by) && ["model", "software"].includes(String(record.chosen.by.kind))) {
     problems.push(invalid("choice_not_by_person", "/chosen/by/kind"));
   }
   const digests = record.claim_sha256;
@@ -25977,13 +26296,13 @@ function searchRules(record, problems) {
   }
   if (Array.isArray(record.locations))
     record.locations.forEach((entry, i) => {
-      if (isObject(entry))
+      if (isObject2(entry))
         place(entry.name, `/locations/${i}/name`);
     });
   const candidates = Array.isArray(record.candidates) ? record.candidates : [];
   if (Array.isArray(record.candidate_origins)) {
     record.candidate_origins.forEach((entry, i) => {
-      if (!isObject(entry))
+      if (!isObject2(entry))
         return;
       place(entry.location, `/candidate_origins/${i}/location`);
       if (typeof entry.source === "string" && !candidates.includes(entry.source)) {
@@ -25992,7 +26311,7 @@ function searchRules(record, problems) {
     });
   }
   const { bounds } = record;
-  if (!isObject(bounds))
+  if (!isObject2(bounds))
     return;
   for (const name of ["sites", "excluded_sites"]) {
     const list = bounds[name];
@@ -26033,8 +26352,8 @@ function compositionRules(record, problems) {
       if (blank(record[name]))
         problems.push(invalid("empty_value", `/${name}`));
     repeated(record.records, "/records", problems);
-    const by = isObject(record.performed) ? record.performed.by : undefined;
-    if (isObject(by) && !blank(record.model) && (by.kind !== "model" || by.name !== record.model))
+    const by = isObject2(record.performed) ? record.performed.by : undefined;
+    if (isObject2(by) && !blank(record.model) && (by.kind !== "model" || by.name !== record.model))
       problems.push(invalid("activity_not_by_model", "/performed/by"));
   }
 }
@@ -26043,17 +26362,17 @@ function auditRules(record, problems) {
     problems.push(invalid("empty_value", "/text"));
   repeated(record.passages, "/passages", problems);
   repeated(record.unexamined_sources, "/unexamined_sources", problems);
-  const by = isObject(record.found) && isObject(record.found.by) ? record.found.by : undefined;
+  const by = isObject2(record.found) && isObject2(record.found.by) ? record.found.by : undefined;
   if (by && by.kind !== "model")
     problems.push(invalid("finding_not_by_model", "/found/by/kind"));
-  if (record.status === "confirmed" && !(record.stage === "citation_repair" && isObject(record.result) && record.result.outcome === "fail")) {
+  if (record.status === "confirmed" && !(record.stage === "citation_repair" && isObject2(record.result) && record.result.outcome === "fail")) {
     problems.push(invalid("confirmed_without_result", "/status"));
   }
 }
 function placeRules(record, problems) {
   if (record.kind === "place" && blank(record.label))
     problems.push(invalid("empty_value", "/label"));
-  if (record.kind === "place_name" && isObject(record.name) && blank(record.name.value))
+  if (record.kind === "place_name" && isObject2(record.name) && blank(record.name.value))
     problems.push(invalid("empty_value", "/name/value"));
   if (record.kind !== "place_location")
     return;
@@ -26101,7 +26420,7 @@ function checkRules(record, problems) {
     if (typeof record.package_corpus_digest === "string" && !/^[0-9a-f]{64}$/.test(record.package_corpus_digest))
       problems.push(invalid("bad_digest", "/package_corpus_digest"));
   }
-  if (record.kind === "decision" && isObject(record.decided) && isObject(record.decided.by) && ["model", "software"].includes(String(record.decided.by.kind))) {
+  if (record.kind === "decision" && isObject2(record.decided) && isObject2(record.decided.by) && ["model", "software"].includes(String(record.decided.by.kind))) {
     problems.push(invalid("decision_not_by_person", "/decided/by/kind"));
   }
   if (record.kind === "source") {
@@ -26142,15 +26461,15 @@ function checkRules(record, problems) {
       problems.push(invalid("bad_location", "/url"));
     if (Array.isArray(record.auxiliary)) {
       record.auxiliary.forEach((aux, i) => {
-        if (isObject(aux) && typeof aux.url === "string" && hasCredentials(aux.url))
+        if (isObject2(aux) && typeof aux.url === "string" && hasCredentials(aux.url))
           problems.push(invalid("bad_location", `/auxiliary/${i}/url`));
       });
     }
   }
-  if (record.kind === "source_text" && isObject(record.original)) {
+  if (record.kind === "source_text" && isObject2(record.original)) {
     const { form, files, description, held_at: held } = record.original;
     const list = Array.isArray(files) ? files : [];
-    list.forEach((f, i) => size(isObject(f) ? f.size : undefined, `/original/files/${i}/size`));
+    list.forEach((f, i) => size(isObject2(f) ? f.size : undefined, `/original/files/${i}/size`));
     if (record.original.version_basis !== undefined && typeof record.original.version !== "string") {
       problems.push(invalid("untraceable_version", "/original/version_basis"));
     }
@@ -26161,7 +26480,7 @@ function checkRules(record, problems) {
     }
   }
   if (record.kind === "text_review") {
-    const reviewed = isObject(record.reviewed) && isObject(record.reviewed.by) ? record.reviewed.by.kind : undefined;
+    const reviewed = isObject2(record.reviewed) && isObject2(record.reviewed.by) ? record.reviewed.by.kind : undefined;
     if (reviewed === "model" && record.outcome !== "flagged")
       problems.push(invalid("model_verification", "/outcome"));
   }
@@ -26173,7 +26492,7 @@ function checkRules(record, problems) {
   }
   if (record.kind === "passage") {
     const anchor = Array.isArray(record.anchor) ? record.anchor : [];
-    if (anchor.length === 0 || anchor.some((a) => !isObject(a) || !(Number(a.end) > Number(a.start)) || Number(a.start) < 0)) {
+    if (anchor.length === 0 || anchor.some((a) => !isObject2(a) || !(Number(a.end) > Number(a.start)) || Number(a.start) < 0)) {
       problems.push(invalid("bad_address", "/anchor"));
     }
   }
@@ -26183,7 +26502,7 @@ function checkRules(record, problems) {
   if (record.kind === "note" && (record.type === "extract" || record.type === "paraphrase") && (record.passages === undefined || Array.isArray(record.passages) && record.passages.length === 0)) {
     problems.push(invalid("note_without_passage", "/passages"));
   }
-  if (record.kind === "citation" && isObject(record.sentence)) {
+  if (record.kind === "citation" && isObject2(record.sentence)) {
     const { text, sha256: stated } = record.sentence;
     if (typeof text !== "string")
       return;
@@ -26200,7 +26519,7 @@ function checkRules(record, problems) {
 function validateRecord(record, path) {
   const problems = [];
   const references = [];
-  if (!isObject(record))
+  if (!isObject2(record))
     return { problems: [invalid("not_an_object", "")], references };
   const kind = typeof record.kind === "string" ? record.kind : "";
   const manifest = path.startsWith("sources/");
@@ -26225,7 +26544,7 @@ function validateRecord(record, path) {
 function validatePart(front, paged) {
   const problems = [];
   checkShape("SourcePage", front, "", "source_page", problems, []);
-  if (!isObject(front))
+  if (!isObject2(front))
     return problems;
   const { label_status: status, label, label_basis: basis } = front;
   const bad = (field) => problems.push(invalid("bad_page_label", field));
@@ -26244,7 +26563,7 @@ function validateProject(settings) {
   const problems = [];
   const references = [];
   checkShape("Project", settings, "", "project", problems, references);
-  if (isObject(settings) && Array.isArray(settings.documents)) {
+  if (isObject2(settings) && Array.isArray(settings.documents)) {
     settings.documents.forEach((pattern, i) => {
       if (typeof pattern === "string" && !isDocumentPattern(pattern))
         problems.push(invalid("bad_address", `/documents/${i}`));
@@ -26299,7 +26618,7 @@ function loadFile(file, type) {
     throw error;
   }
   const prefix = (type === "record" ? RECORD_SCHEMA : PROJECT_SCHEMA).split("/")[0];
-  if (isObject(value) && (newerVersion(value.schema, prefix) || type === "project" && Number(value.format) > PROJECT_FORMAT)) {
+  if (isObject2(value) && (newerVersion(value.schema, prefix) || type === "project" && Number(value.format) > PROJECT_FORMAT)) {
     return { ...base, state: "version_unsupported" };
   }
   const validation = type === "record" ? validateRecord(value, file.path) : validateProject(value);
@@ -26315,7 +26634,7 @@ function loadFile(file, type) {
     ],
     references: validation.references
   };
-  if (isObject(value))
+  if (isObject2(value))
     loaded.data = value;
   return loaded;
 }
@@ -26345,7 +26664,7 @@ function checkKeys(sources) {
     for (let at = old;at && !seen.has(at); ) {
       seen.add(at);
       const retired = at.data.retired;
-      if (!isObject(retired) || typeof retired.replaced_by !== "string")
+      if (!isObject2(retired) || typeof retired.replaced_by !== "string")
         return false;
       if (retired.replaced_by === idOf(other.file))
         return other.file !== old;
@@ -26368,7 +26687,7 @@ function checkAdmissions(records, byId) {
     const data = file.data;
     if (file.state !== "ok" || data?.kind !== "decision" || isRetired(data) || blocking(file.problems))
       continue;
-    const at = isObject(data.decided) ? Date.parse(String(data.decided.at)) : Number.NaN;
+    const at = isObject2(data.decided) ? Date.parse(String(data.decided.at)) : Number.NaN;
     if (typeof data.source !== "string" || Number.isNaN(at))
       continue;
     const held = latest.get(data.source);
@@ -26476,7 +26795,10 @@ function loadText(directory, files, manifest, parsed) {
   const parts = [];
   const partFiles = [];
   const listed = new Set;
-  const entries = (Array.isArray(data.pages) ? data.pages : []).filter(isObject);
+  const entries = (Array.isArray(data.pages) ? data.pages : []).filter(isObject2);
+  if (entries.length > 0 && entries.every((entry) => entry.file === "text.md")) {
+    return loadMarked(directory, files, manifest, parsed, entries, paged);
+  }
   let previous = -1;
   for (const entry of entries) {
     const index = Number(entry.index);
@@ -26506,18 +26828,7 @@ function loadText(directory, files, manifest, parsed) {
       parts.push(storedPart(file, index, part.front, part.blocks, parsed));
     }
   }
-  const original = isObject(data.original) ? data.original : {};
-  if (paged && data.coverage === "all" && typeof original.page_count === "number") {
-    const have = new Set(entries.map((e) => Number(e.index)));
-    const missing = Array.from({ length: Math.min(original.page_count, 1e5) }, (_, i) => i).filter((i) => !have.has(i));
-    if (missing.length > 0 || have.size !== original.page_count) {
-      damage.push({
-        code: "page_count",
-        path: manifest.path,
-        detail: `the original has ${original.page_count} pages and ${have.size} are listed${missing.length > 0 ? `; missing index ${missing.slice(0, 20).join(", ")}` : ""}`
-      });
-    }
-  }
+  checkPageCount(data, manifest.path, entries, paged, damage);
   const strays = [];
   for (const [path, file] of files) {
     if (listed.has(path) || path === manifest.path)
@@ -26531,6 +26842,89 @@ function loadText(directory, files, manifest, parsed) {
   const sound = manifest.state === "ok" && !blocking(manifest.problems);
   const usable = sound && damage.length === 0 && partFiles.every((f) => f.state === "ok" && !blocking(f.problems));
   const notHeld = sound && entries.length > 0 && partFiles.length === 0 && damage.length === entries.length && damage.every((d) => d.code === "part_missing");
+  return { text: { manifest, directory, parts, damage, usable, notHeld }, partFiles, strays };
+}
+function checkPageCount(data, path, entries, paged, damage) {
+  const original = isObject2(data.original) ? data.original : {};
+  if (paged && data.coverage === "all" && typeof original.page_count === "number") {
+    const have = new Set(entries.map((e) => Number(e.index)));
+    const missing = Array.from({ length: Math.min(original.page_count, 1e5) }, (_, i) => i).filter((i) => !have.has(i));
+    if (missing.length > 0 || have.size !== original.page_count) {
+      damage.push({
+        code: "page_count",
+        path,
+        detail: `the original has ${original.page_count} pages and ${have.size} are listed${missing.length > 0 ? `; missing index ${missing.slice(0, 20).join(", ")}` : ""}`
+      });
+    }
+  }
+}
+function loadMarked(directory, files, manifest, parsed, entries, paged) {
+  const damage = [];
+  const parts = [];
+  const partFiles = [];
+  const listed = new Set([`${directory}/text.md`]);
+  let previous = -1;
+  for (const entry of entries) {
+    const index = Number(entry.index);
+    if (index <= previous || !paged && index !== previous + 1)
+      damage.push({ code: "part_sequence", path: `${directory}/text.md`, detail: `index ${index} after ${previous}` });
+    previous = index;
+    if (!Number.isSafeInteger(entry.bytes) || Number(entry.bytes) < 1)
+      damage.push({ code: "part_index", path: `${directory}/text.md`, detail: `index ${index} has no byte length` });
+  }
+  const held = files.get(`${directory}/text.md`);
+  const text = held ? textOf(held) : undefined;
+  if (!held || text === undefined) {
+    if (entries.length > 0)
+      for (const entry of entries)
+        damage.push({ code: "part_missing", path: `${directory}/text.md`, detail: `index ${entry.index}` });
+  } else if (!damage.some((item) => item.code === "part_index" || item.code === "part_sequence")) {
+    const cut = readMarkedSlices(text, entries.map((entry) => ({ index: Number(entry.index), bytes: Number(entry.bytes) })));
+    if ("problem" in cut)
+      damage.push({ code: "part_edited", path: `${directory}/text.md`, detail: cut.problem });
+    else {
+      partFiles.push({
+        path: `${directory}/text.md`,
+        ...held.bytes ? { bytes: held.bytes } : {},
+        state: "ok",
+        formattable: false,
+        canonical: true,
+        problems: [],
+        references: []
+      });
+      entries.forEach((entry, i) => {
+        const index = Number(entry.index);
+        const slice = cut.slices[i];
+        const file = { path: `${directory}/text.md`, bytes: new TextEncoder().encode(slice) };
+        if (fileDigest(slice) !== entry.sha256)
+          damage.push({ code: "part_edited", path: `${directory}/text.md`, detail: `index ${index}` });
+        const { loaded, part } = loadPart(file, paged);
+        if (!part || blocking(loaded.problems))
+          damage.push({ code: "part_unreadable", path: file.path, detail: `index ${index}` });
+        if (part) {
+          const said = Number(part.front.index);
+          if (said !== index)
+            damage.push({ code: "part_index", path: file.path, detail: `the part says index ${said}` });
+          parts.push(storedPart(file, index, part.front, part.blocks, parsed));
+        }
+      });
+    }
+  }
+  checkPageCount(manifest.data, manifest.path, entries, paged, damage);
+  const strays = [];
+  for (const [path, file] of files) {
+    if (listed.has(path) || path === manifest.path)
+      continue;
+    if (/^(pages\/p|sections\/s)\d{4,}\.md$/.test(path.slice(directory.length + 1))) {
+      damage.push({ code: "part_unlisted", path });
+      partFiles.push(loadPart(file, paged).loaded);
+    } else
+      strays.push(file);
+  }
+  const sound = manifest.state === "ok" && !blocking(manifest.problems);
+  const usable = sound && damage.length === 0 && partFiles.every((file) => file.state === "ok" && !blocking(file.problems));
+  const missing = damage.filter((item) => item.code === "part_missing");
+  const notHeld = sound && entries.length > 0 && !held && missing.length === entries.length && damage.length === entries.length;
   return { text: { manifest, directory, parts, damage, usable, notHeld }, partFiles, strays };
 }
 function loadSources(sources) {
@@ -26582,14 +26976,32 @@ function readOnce(content, settings) {
     return read;
   };
 }
-function loadCorpus(content) {
-  const settings = loadFile(content.settings, "project");
-  const found = loadSources(content.sources);
-  const records = [
-    ...content.records.map((file) => loadFile(file, "record")),
-    ...found.manifests,
-    ...found.stray
-  ].sort((a, b) => compareCodePoints(a.path, b.path));
+function loadCorpus(content, draft = []) {
+  const encoder = new TextEncoder;
+  const planned = new Map(draft.map(({ path, text }) => [path, { path, bytes: encoder.encode(text) }]));
+  const over = (files, prefix) => planned.size === 0 ? files : [...files.filter((file) => !planned.has(file.path)), ...[...planned.values()].filter((file) => file.path.startsWith(prefix))];
+  const settings = loadFile(planned.get("stemma.json") ?? content.settings, "project");
+  const sources = over(content.sources, "sources/");
+  const found = loadSources(sources);
+  const files = content.catalog ?? [];
+  const expectation = content.catalogExpectation;
+  const expected = expectation && "paths" in expectation ? expectation.paths : undefined;
+  const history = content.catalogHistory;
+  const ported = catalogFilesOf(files) || Boolean(expected?.length);
+  const lives = ported ? readCatalog(files, expected) : undefined;
+  const loss = history && "loss" in history ? history.loss : [];
+  const reverted = history && "reverted" in history ? history.reverted : new Map;
+  const checkoutFindings = lives && reverted.size ? revertedHeads(lives.lines, lives.heads, reverted) : [];
+  const committedFindings = history && "resurrected" in history ? history.resurrected : [];
+  const findings = [...new Map([...committedFindings, ...checkoutFindings].map((finding) => [`${finding.head}:${finding.digest}:${finding.revert}`, finding])).values()];
+  const records = lives ? catalogRecords(lives, content, new Set(checkoutFindings.map((finding) => finding.head))) : content.records.map((file) => loadFile(file, "record"));
+  if (planned.size > 0) {
+    const replaced = records.filter((file) => !planned.has(file.path));
+    records.length = 0;
+    records.push(...replaced, ...[...planned.values()].filter((file) => file.path.startsWith("records/")).map((file) => loadFile(file, "record")));
+  }
+  records.push(...found.manifests, ...found.stray);
+  records.sort((a, b) => compareCodePoints(a.path, b.path));
   const byId = new Map;
   const unreadableIds = new Set;
   for (const file of records) {
@@ -26611,18 +27023,72 @@ function loadCorpus(content) {
     checkReferences(file, byId, unreadableIds);
   checkAdmissions(records, byId);
   const texts = new Map(found.texts.flatMap((t) => idOf(t.manifest) ? [[idOf(t.manifest), t]] : []));
-  const corpus = { settings, records, partFiles: found.partFiles, texts, sources: content.sources, byId, manuscript: content.manuscript, research: content.research, binaries: content.binaries ?? (() => []), asset: content.asset ?? (() => ({ problem: "not_here" })), documents: readOnce(content, settings) };
+  const catalogRevert = history && "unverifiable" in history ? { unverifiable: true } : findings.length > 0 ? { findings } : undefined;
+  const corpus = {
+    settings,
+    records,
+    partFiles: found.partFiles,
+    texts,
+    sources,
+    catalogFiles: ported ? files : [],
+    byId,
+    manuscript: over(content.manuscript, "manuscript/"),
+    research: content.research,
+    binaries: content.binaries ?? (() => []),
+    asset: content.asset ?? (() => ({ problem: "not_here" })),
+    documents: readOnce(content, settings),
+    ...catalogRevert ? { catalogRevert } : {},
+    ...lives || loss.length > 0 || reverted.size > 0 ? { catalog: {
+      lines: lives?.lines ?? [],
+      heads: lives?.heads ?? [],
+      problems: [...lives?.problems ?? [], ...loss.map((lost) => ({ path: lost.path, detail: `Committed history lost the exact line with SHA-256 ${lost.line}.`, ...lost.id ? { id: lost.id } : {}, loss: lost }))],
+      unverifiable: ported && !expected || Boolean(history && "unverifiable" in history),
+      saves: content.catalogSaves ?? [],
+      reverted,
+      ignored: content.ignoredCatalog
+    } } : {}
+  };
   if (content.rules)
     corpus.rules = content.rules;
   if (content.report)
     corpus.report = content.report;
   return corpus;
 }
+function catalogRecords(read, content, revertedHeads) {
+  const records = [];
+  for (const file of content.records) {
+    if (file.path.endsWith(".json"))
+      read.problems.push({ path: file.path, detail: "A legacy record shares the project with catalog segments." });
+    else
+      records.push(loadFile(file, "record"));
+  }
+  const counts = new Map;
+  for (const head of read.heads)
+    counts.set(head.id, (counts.get(head.id) ?? 0) + 1);
+  const seen = new Set;
+  for (const head of read.heads) {
+    if (seen.has(head.id))
+      continue;
+    seen.add(head.id);
+    const path = headPath(head.body);
+    if (counts.get(head.id) > 1 || revertedHeads.has(head.digest)) {
+      records.push({ path, state: "unreadable", unreadable: "catalog_withheld", formattable: false, problems: [], references: [] });
+    } else {
+      records.push(loadFile({ path, bytes: new TextEncoder().encode(canonical(head.body)) }, "record"));
+    }
+  }
+  return records;
+}
 function corpusDigest(corpus) {
-  const lines = [corpus.settings, ...corpus.records.filter((f) => !f.path.startsWith("sources/"))].map((file) => [
-    file.path,
-    file.data ? digest(file.data) : file.bytes ? sha256(file.bytes) : "unreadable"
-  ]);
+  const catalog = corpus.catalogFiles.filter((file) => file.path.startsWith("catalog/"));
+  const recordDigest = (file) => file.data ? digest(file.data) : file.bytes ? sha256(file.bytes) : "unreadable";
+  const lines = catalog.length > 0 ? [[corpus.settings.path, recordDigest(corpus.settings)], ...catalog.map((file) => [file.path, file.bytes ? sha256(file.bytes) : "unreadable"])] : [corpus.settings, ...corpus.records.filter((file) => !file.path.startsWith("sources/"))].map((file) => [file.path, recordDigest(file)]);
+  if (catalog.length > 0) {
+    for (const file of corpus.records) {
+      if (file.state === "stray" && file.path.startsWith("records/"))
+        lines.push([file.path, recordDigest(file)]);
+    }
+  }
   for (const file of corpus.sources) {
     lines.push([file.path, file.bytes ? fileDigest(new TextDecoder().decode(file.bytes)) : "unreadable"]);
   }
@@ -26994,14 +27460,14 @@ class Walker {
         const valueType = spec.type.value;
         const searched = NOT_SEARCHED.has(valueType) ? undefined : at.searched;
         if (at.top && ENTRY_TYPES.includes(valueType)) {
-          for (const one of items.filter(isObject))
+          for (const one of items.filter(isObject2))
             this.entry(entity, valueType, one, path, refPath, searched);
         } else if (valueType === "Text" && !many) {
           const names = typeName === "BibField" && PATH_BIB_FIELDS.has(String(value.name).toLowerCase()) ? "Original.held_at" : undefined;
-          if (isObject(item))
+          if (isObject2(item))
             this.text(entity, item, path, order, searched, names);
         } else if (many) {
-          const lines = items.filter(isObject).flatMap((one) => {
+          const lines = items.filter(isObject2).flatMap((one) => {
             const line = { type: entity.type, key: entity.key, properties: {} };
             const scratch = new Walker;
             scratch.walk(line, valueType, one, { path: [], refPath, order: [], searched, top: false });
@@ -27015,7 +27481,7 @@ class Walker {
           });
           if (lines.length > 0)
             this.set(entity, propertyName(path), lines, { type: "string", many: true }, order);
-        } else if (isObject(item)) {
+        } else if (isObject2(item)) {
           this.walk(entity, valueType, item, { path, refPath, order, searched, top: false });
         }
         continue;
@@ -27045,7 +27511,7 @@ class Walker {
       put(base, text.value, false, 0);
     if (typeof text.lang === "string")
       this.set(entity, `${base}Lang`, text.lang, { type: "string", many: false }, [...order, 1]);
-    const variants = (Array.isArray(text.variants) ? text.variants : []).filter(isObject);
+    const variants = (Array.isArray(text.variants) ? text.variants : []).filter(isObject2);
     for (const [kind, suffix, rank] of [["original", "Original", 2], ["transliteration", "Romanized", 3], ["translation", "Translated", 4]]) {
       const values = variants.filter((v) => v.kind === kind).flatMap((v) => typeof v.value === "string" && this.scalar(v.value, entity.type, field) !== undefined ? [v.value] : []);
       if (values.length > 0)
@@ -27082,13 +27548,13 @@ function releasable(data, excess, checked, omit) {
     const { geometry: _g, ...rest } = out;
     out = rest;
     omit("restricted_geometry");
-    if (isObject(out.review) && out.review.content_sha256 !== undefined) {
+    if (isObject2(out.review) && out.review.content_sha256 !== undefined) {
       const { content_sha256: _d, ...review } = out.review;
       out = { ...out, review };
       omit("restricted_digest");
     }
   }
-  if (isObject(out.item) && !checked.has(String(out.item.record)) && out.item.content_sha256 !== undefined) {
+  if (isObject2(out.item) && !checked.has(String(out.item.record)) && out.item.content_sha256 !== undefined) {
     const { content_sha256: _d, ...item } = out.item;
     out = { ...out, item };
     omit(excess.has(String(item.record)) ? "restricted_digest" : "unchecked_digest");
@@ -27102,7 +27568,7 @@ var cut = (text, most = 160) => {
 };
 var typeWords = (type) => upper(type.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().replace(/\bai\b/, "AI"));
 var personName = (name) => {
-  if (!isObject(name))
+  if (!isObject2(name))
     return "";
   if (typeof name.literal === "string")
     return name.literal;
@@ -27217,7 +27683,7 @@ function project(corpus, states, options = {}) {
     for (const [field, spec] of Object.entries(TYPES[KIND_TYPES[String(own.kind)]])) {
       if (typeof spec.type !== "object" || !ENTRY_TYPES.includes(spec.type.value))
         continue;
-      for (const one of (Array.isArray(own[field]) ? own[field] : []).filter(isObject)) {
+      for (const one of (Array.isArray(own[field]) ? own[field] : []).filter(isObject2)) {
         entryData.set(`${spec.type.value}\x00${idOf(file)}.${String(one.lid)}`, one);
       }
     }
@@ -27312,15 +27778,15 @@ function project(corpus, states, options = {}) {
   };
 }
 function agentWords(corpus, source, filtered) {
-  return (Array.isArray(source.contributions) ? source.contributions : []).filter(isObject).flatMap((entry) => {
+  return (Array.isArray(source.contributions) ? source.contributions : []).filter(isObject2).flatMap((entry) => {
     const file = typeof entry.agent === "string" ? corpus.byId.get(entry.agent) : undefined;
     if (!file?.data || file.data.kind !== "agent" || isRetired(file.data) || file.problems.some((p) => p.reason === "record_invalid"))
       return [];
     const data = filtered ? filtered.get(String(entry.agent)) : file.data;
     if (!data)
       return [];
-    const variants = (Array.isArray(data.variants) ? data.variants : []).filter(isObject).map((v) => String(v.value));
-    const name = isObject(data.name) ? Object.values(data.name).map(String) : [];
+    const variants = (Array.isArray(data.variants) ? data.variants : []).filter(isObject2).map((v) => String(v.value));
+    const name = isObject2(data.name) ? Object.values(data.name).map(String) : [];
     return [...name, ...variants].filter((w) => !isLocalPath(w));
   });
 }
@@ -27726,7 +28192,17 @@ var TEMPLATES = {
   "restricted.leak:check_error": CHECK_FAILED,
   "coordinate.stray:coordinate_text": explain("Text in a project file looks like a map coordinate. The value is not repeated here.", COORDINATE_WHY, ["Look at the position in the evidence. If it is a sensitive site, remove the value from the file (git history may still hold it). If it is public or not a coordinate, you need do nothing."]),
   "coordinate.stray:file_unreadable": explain("A project file could not be read, so it was not scanned for coordinates.", COORDINATE_WHY, ["Make the file a readable UTF-8 file inside the project, then run `check` again."]),
-  "coordinate.stray:check_error": explain("The check itself failed while running, so this was not checked.", "This is a defect in Stemma, not a pass.", ["Report the defect together with the Stemma version."])
+  "coordinate.stray:check_error": explain("The check itself failed while running, so this was not checked.", "This is a defect in Stemma, not a pass.", ["Report the defect together with the Stemma version."]),
+  "catalog.incomplete:missing_or_invalid": explain("The catalog is incomplete.", "Stemma cannot account for every record version in this checkout.", ["Compare the named path with Git. Recover missing bytes, or commit or move aside an unexplained segment."]),
+  "catalog.incomplete:ignored_segment": explain("A Git ignore rule matches this catalog segment.", "New catalog files that match the rule may be left out of commits.", ["Change the named ignore rule and add the affected segment to Git."]),
+  "catalog.incomplete:pending_save": explain("A pending catalog save is incomplete.", "Its expected bytes could not be found or read in this checkout.", ["Recover the segment, or run `catalog discard-pending <save-id>` with the save ID if you intentionally discarded the save."]),
+  "catalog.incomplete:history_unavailable": explain("Catalog completeness could not be verified.", "The files can be read locally, but the committed history is unavailable.", ["Use a complete Git checkout to verify the catalog against its history."]),
+  "catalog.incomplete:check_error": CHECK_FAILED,
+  "record.clash:multiple_heads": explain("This record has more than one current version.", "No version can be used as the current record until a save supersedes the conflicting versions.", ["Inspect the named versions and use `record edit --keep <digest>` to save the version you intend."]),
+  "record.clash:check_error": CHECK_FAILED,
+  "catalog.revert_resurrected:reverted_line": explain("A current head still reaches a line an authorized revert introduced.", "A later merge or copy can put that line back without anyone choosing it. Citations that use it stay unchecked until a later save supersedes it.", ["Inspect the reverted version and the current head, named in the evidence. Correct the record, or save the version you mean with `record edit --keep` and `--after-revert` for each reverted digest."]),
+  "catalog.revert_resurrected:history_unavailable": explain("The history this check needs is not available, so a reverted line could not be looked for.", "A shallow clone or a missing blob needed by the check leaves the question open.", ["Fetch the missing history, or check the project from a complete clone."]),
+  "catalog.revert_resurrected:check_error": CHECK_FAILED
 };
 var PROBLEMS = {
   not_an_object: "expected a JSON object",
@@ -28459,8 +28935,8 @@ var activeRecords = (corpus, kind) => once(corpus, "active", () => grouped(corpu
 var activeWhere = (corpus, kind, field, value) => once(corpus, `active ${kind} by ${field}`, () => grouped(activeRecords(corpus, kind), (f) => [f.data[field]])).get(value) ?? NONE;
 
 // packages/core/src/verification.ts
-var list = (value) => Array.isArray(value) ? value.filter(isObject) : [];
-var atOf = (data, field) => String(isObject(data[field]) ? data[field].at : "");
+var list = (value) => Array.isArray(value) ? value.filter(isObject2) : [];
+var atOf = (data, field) => String(isObject2(data[field]) ? data[field].at : "");
 var reconversions = (corpus, text) => activeWhere(corpus, "comparison_run", "text", text).filter((r) => r.data.method === "reconversion").sort((a, b) => atOf(b.data, "run").localeCompare(atOf(a.data, "run")) || (a.path < b.path ? 1 : -1));
 var comparedDigest = (method, blocks) => method === "reconversion" ? madeOnce(blocks, "reconversion digest", () => sha256(`${textDigest(blocks)}
 ${asConverted(blocks)}`)) : textDigest(blocks);
@@ -28495,7 +28971,7 @@ function reviewDigest(text, scope, index) {
 function currentReview(review, text) {
   return list(review.pages).every((p) => reviewDigest(text, String(review.scope), Number(p.index)) === p.sha256);
 }
-var byPerson = (review) => isObject(review.reviewed) && isObject(review.reviewed.by) && review.reviewed.by.kind === "person";
+var byPerson = (review) => isObject2(review.reviewed) && isObject2(review.reviewed.by) && review.reviewed.by.kind === "person";
 function coverageOf(corpus, text, tools = {}) {
   const id = idOf(text.manifest);
   const data = text.manifest.data;
@@ -28534,7 +29010,7 @@ function coverageOf(corpus, text, tools = {}) {
     text: id,
     source: String(data.source),
     directory: text.directory,
-    method: String(isObject(data.conversion) ? data.conversion.method : ""),
+    method: String(isObject2(data.conversion) ? data.conversion.method : ""),
     parts: text.parts.length,
     reviewed_by_person: whole.size,
     stale_reviews: stale,
@@ -28604,7 +29080,7 @@ var preformatted = (view) => layoutRegions(view).filter((r) => r.block.role === 
 var paragraphsOf = (part, main) => blockSpans(part, main).flatMap(({ block, start, end }) => PARAGRAPH_ROLES.includes(block.role) ? [{ start, end }] : []);
 function viewOf(loaded) {
   const data = loaded.manifest.data;
-  const conversion = isObject(data.conversion) ? data.conversion : {};
+  const conversion = isObject2(data.conversion) ? data.conversion : {};
   const counted = new Map;
   const parts = loaded.parts.map((part) => {
     const front = part.front;
@@ -28650,7 +29126,7 @@ function viewOf(loaded) {
     source: String(data.source),
     loaded,
     paged: data.paged === true,
-    ...isObject(data.original) && isObject(data.original.repository_file) && data.paged !== true ? { firstLine: Number(loaded.parts[0]?.front.first_line ?? 1) } : {},
+    ...isObject2(data.original) && isObject2(data.original.repository_file) && data.paged !== true ? { firstLine: Number(loaded.parts[0]?.front.first_line ?? 1) } : {},
     method: String(conversion.method),
     level: String(conversion.level),
     parts,
@@ -30014,7 +30490,7 @@ function tablePart(block, from, to) {
 }
 function keepsLayout(manifest) {
   const recorded = recordedConverter(manifest);
-  const files = isObject(manifest.original) && Array.isArray(manifest.original.files) ? manifest.original.files.filter(isObject) : [];
+  const files = isObject2(manifest.original) && Array.isArray(manifest.original.files) ? manifest.original.files.filter(isObject2) : [];
   return recorded !== undefined && rulesFor(recorded) === "3" && files.some((f) => ["text/html", "application/xhtml+xml", "text/markdown", "application/pdf"].includes(String(f.media_type)));
 }
 function layoutOf(view, stream, start, end) {
@@ -30039,7 +30515,7 @@ function recordedLayout(passage) {
   let at = 0;
   const pieces = [];
   for (const piece of passage.layout) {
-    if (!isObject(piece) || piece.role !== "preformatted" && piece.role !== "table")
+    if (!isObject2(piece) || piece.role !== "preformatted" && piece.role !== "table")
       return;
     const { start, end, table, columns } = piece;
     if (typeof start !== "number" || typeof end !== "number" || start < at || end <= start)
@@ -30070,7 +30546,7 @@ function asRecorded(now, recorded) {
   const kept = Array.isArray(recorded) ? recorded : [];
   return now.map((piece, i) => {
     const was = kept[i];
-    if (piece.columns === undefined || isObject(was) && was.columns !== undefined)
+    if (piece.columns === undefined || isObject2(was) && was.columns !== undefined)
       return piece;
     const { columns: _, ...rest } = piece;
     return rest;
@@ -30094,6 +30570,8 @@ function fileResults(file) {
   const subject = subjectOf(file);
   const evidence = [location("file", file.path)];
   const finding = (outcome, reason, locus, extra = []) => result({ check, outcome, reason, subject, locus: `${file.path}#${locus}`, evidence: [...evidence, ...extra] });
+  if (file.unreadable === "catalog_withheld")
+    return [];
   if (file.state === "unreadable") {
     return [finding("unverifiable", "record_unreadable", "file", [{ name: "problem", class: "metadata", value: file.unreadable }])];
   }
@@ -30364,11 +30842,11 @@ function spanAmongSections(view, start, end, places) {
   return pieces.every(Boolean) ? "covered" : pieces.some(Boolean) ? "partly" : "elsewhere";
 }
 function placeLink(corpus, text, locator) {
-  const anchor = isObject(locator) ? locator.anchor : undefined;
+  const anchor = isObject2(locator) ? locator.anchor : undefined;
   const manifest = corpus.texts.get(text)?.manifest.data;
-  if (typeof anchor !== "string" || !manifest || !isObject(manifest.original))
+  if (typeof anchor !== "string" || !manifest || !isObject2(manifest.original))
     return;
-  const files = Array.isArray(manifest.original.files) ? manifest.original.files.filter(isObject) : [];
+  const files = Array.isArray(manifest.original.files) ? manifest.original.files.filter(isObject2) : [];
   const hashes = new Set(files.map((f) => f.sha256));
   const address = activeWhere(corpus, "upstream", "source", manifest.source).map((f) => f.data).find((d) => typeof d.url === "string" && /^https?:\/\//i.test(d.url) && hashes.has(d.sha256))?.url;
   if (typeof address !== "string")
@@ -30402,7 +30880,7 @@ function locatorParts(value, end, known = new Set) {
 }
 var PAGE_TERMS = new Set(["page", "folio"]);
 function citedPages(locator) {
-  if (!isObject(locator) || !PAGE_TERMS.has(String(locator.label)) || typeof locator.value !== "string")
+  if (!isObject2(locator) || !PAGE_TERMS.has(String(locator.label)) || typeof locator.value !== "string")
     return;
   const labels = [];
   for (const part of locatorParts(locator.value, locator.end)) {
@@ -30533,7 +31011,7 @@ function arabicPages(value, end) {
   }
   return out;
 }
-var relationsOf = (data) => Array.isArray(data.relations) ? data.relations.filter(isObject) : [];
+var relationsOf = (data) => Array.isArray(data.relations) ? data.relations.filter(isObject2) : [];
 function parentBook(data) {
   const parent = relationsOf(data).find((relation) => relation.type === "part_of" && typeof relation.target === "string");
   return parent ? String(parent.target) : undefined;
@@ -30543,7 +31021,7 @@ function labelOf(data) {
   if (typeof data.citation_key === "string" && data.citation_key.trim() !== "")
     return data.citation_key;
   const title = data.title;
-  if (isObject(title) && typeof title.value === "string" && title.value.trim() !== "")
+  if (isObject2(title) && typeof title.value === "string" && title.value.trim() !== "")
     return title.value;
   return "a chapter";
 }
@@ -30553,7 +31031,7 @@ function responseOf(data) {
     return;
   try {
     const value = JSON.parse(data.response);
-    return isObject(value) ? value : undefined;
+    return isObject2(value) ? value : undefined;
   } catch {
     return;
   }
@@ -30572,7 +31050,7 @@ function catalogueExtent(corpus, source) {
   return;
 }
 function recordedSpans(data) {
-  const recorded = (Array.isArray(data.extents) ? data.extents : []).filter(isObject).filter((extent) => extent.label === "page");
+  const recorded = (Array.isArray(data.extents) ? data.extents : []).filter(isObject2).filter((extent) => extent.label === "page");
   if (recorded.length === 0)
     return;
   return recorded.flatMap((extent) => {
@@ -30586,7 +31064,7 @@ function recordedSpans(data) {
 function listSpans(response) {
   if (!response || !Array.isArray(response.chapters))
     return;
-  return response.chapters.filter(isObject).flatMap((chapter) => {
+  return response.chapters.filter(isObject2).flatMap((chapter) => {
     if (typeof chapter.title !== "string" || typeof chapter.page !== "string")
       return [];
     const span = pageSpan(chapter.page);
@@ -30708,7 +31186,7 @@ function judgeLocator(texts, source, locator) {
     const met = chapters.filter((chapter) => pages.some((part) => part.first <= chapter.last && chapter.first <= part.last));
     return { outcome: "fail", reason: "crosses_chapter", evidence: named(met) };
   }
-  const recorded = (Array.isArray(source.extents) ? source.extents : []).filter(isObject).filter((e) => e.label === term);
+  const recorded = (Array.isArray(source.extents) ? source.extents : []).filter(isObject2).filter((e) => e.label === term);
   const catalogue = recorded.length === 0 && term === "page" ? catalogueExtent(texts.corpus, String(source.id)) : undefined;
   if (recorded.length > 0 || catalogue) {
     const shown = catalogue ? meta2("extent", `page ${catalogue.first}-${catalogue.last} (in a saved Crossref record)`) : meta2("extent", `${term} ${recorded.map((e) => `${String(e.first)}-${String(e.last)}`).join(", ")} (recorded on the source)`);
@@ -30967,7 +31445,7 @@ function compareQuotation(quotation, searches, skipped, keptHyphens = []) {
 }
 var searchesOf = (views) => views.flatMap((view) => ["main", "notes"].filter((s) => view.streams[s].text !== "").map((stream) => ({ view, stream })));
 function passageVerdict(texts, passage) {
-  const quote = isObject(passage.quote) && typeof passage.quote.exact === "string" ? passage.quote.exact : "";
+  const quote = isObject2(passage.quote) && typeof passage.quote.exact === "string" ? passage.quote.exact : "";
   const now = textAt(texts, passage);
   if (now.state === "unavailable")
     return { outcome: "unverifiable", reason: "text_unavailable", evidence: [meta3("profile", QUOTE_PROFILE)] };
@@ -31003,7 +31481,7 @@ function departures(corpus, texts, citation) {
   if (citation.passage === undefined)
     return;
   const passage = corpus.byId.get(String(citation.passage))?.data;
-  if (passage?.kind !== "passage" || !isObject(passage.quote))
+  if (passage?.kind !== "passage" || !isObject2(passage.quote))
     return;
   const expected = passageQuotation(texts, passage);
   const out = [];
@@ -31011,7 +31489,7 @@ function departures(corpus, texts, citation) {
     out.push(sourceText("passage_quotation", expected));
   const moved = citation.locator === undefined || canonical(citation.locator) !== canonical(passage.locator);
   if (moved) {
-    out.push(meta3("passage_locator", isObject(passage.locator) ? `${String(passage.locator.label)} ${String(passage.locator.value)}` : "none"));
+    out.push(meta3("passage_locator", isObject2(passage.locator) ? `${String(passage.locator.label)} ${String(passage.locator.value)}` : "none"));
   }
   if (out.length === 0)
     return;
@@ -31110,7 +31588,7 @@ function quoteResults(corpus, texts = new SourceTexts(corpus)) {
     item: itemOf(file)
   });
   const ofSource = (file) => String(file.data.source);
-  results.push(...groupedByKey(usedPassages(corpus), ofSource, (passage) => record(passage, passageVerdict(texts, passage.data), isObject(passage.data.quote) ? String(passage.data.quote.exact) : "", "passage")));
+  results.push(...groupedByKey(usedPassages(corpus), ofSource, (passage) => record(passage, passageVerdict(texts, passage.data), isObject2(passage.data.quote) ? String(passage.data.quote.exact) : "", "passage")));
   results.push(...groupedByKey(active(corpus, "note").filter((n) => n.data.type === "extract"), ofSource, (note) => {
     const body = String(note.data.body);
     const searches = [note.data.passages ?? []].flat().flatMap((id) => {
@@ -31267,7 +31745,7 @@ var samePlace = (cited, stored) => {
   const plain = (value) => String(value).replace(/-/g, "\u2013").trim();
   return cited.label === stored.label && plain(cited.value) === plain(stored.value);
 };
-var list2 = (value) => Array.isArray(value) ? value.filter(isObject) : [];
+var list2 = (value) => Array.isArray(value) ? value.filter(isObject2) : [];
 var invalid2 = (file) => file.problems.some((p) => p.reason === "record_invalid");
 var words3 = (value) => typeof value === "string" && value !== "";
 function releasable2(value, location = false) {
@@ -31288,7 +31766,7 @@ function liesWithin(texts, passage, cited) {
 function citedPlaceFits(texts, passage, cited) {
   if (!cited)
     return;
-  if (samePlace(cited, isObject(passage.locator) ? passage.locator : {}))
+  if (samePlace(cited, isObject2(passage.locator) ? passage.locator : {}))
     return "same";
   return liesWithin(texts, passage, cited) ? "within" : undefined;
 }
@@ -31347,7 +31825,7 @@ class SourceViews {
     return {
       id,
       ...optional("key", releasable2(data.citation_key)),
-      ...optional("title", releasable2(isObject(data.title) ? data.title.value : undefined))
+      ...optional("title", releasable2(isObject2(data.title) ? data.title.value : undefined))
     };
   }
   containerOf(id) {
@@ -31396,7 +31874,7 @@ class SourceViews {
     if (!file)
       throw new InvalidInput(`No readable passage record has the ID ${id}.`);
     const data = file.data;
-    const locator = isObject(data.locator) && words3(data.locator.value) ? { label: String(data.locator.label), value: data.locator.value } : undefined;
+    const locator = isObject2(data.locator) && words3(data.locator.value) ? { label: String(data.locator.label), value: data.locator.value } : undefined;
     const source = String(data.source);
     const held = this.record(source, "source") ? this.work(source) : undefined;
     const base = {
@@ -31429,7 +31907,7 @@ class SourceViews {
     if (!view)
       return fail({ state: "damaged_file", why: WHY.damaged_file });
     const anchor = anchorsOf(data);
-    const exact = isObject(data.quote) ? data.quote.exact : undefined;
+    const exact = isObject2(data.quote) ? data.quote.exact : undefined;
     const whole = (n) => typeof n === "number" && Number.isInteger(n) && n >= 0;
     const formed = Array.isArray(data.anchor) && anchor.length > 0 && anchor.length === data.anchor.length && words3(exact) && anchor.every((a, i) => whole(a.index) && whole(a.start) && whole(a.end) && a.start < a.end && words3(a.page_sha256) && (a.stream === "main" || a.stream === "notes") && a.stream === anchor[0].stream && (i === 0 || a.index > anchor[i - 1].index));
     if (!formed)
@@ -31517,7 +31995,7 @@ class SourceViews {
         const reading = releasable2(f.reading);
         return reading === undefined ? [] : [{ reading, ...optional("suggested", releasable2(f.suggested)), ...optional("note", releasable2(f.note)) }];
       });
-      const reviewed = isObject(review.reviewed) && isObject(review.reviewed.by) ? review.reviewed.by.kind : undefined;
+      const reviewed = isObject2(review.reviewed) && isObject2(review.reviewed.by) ? review.reviewed.by.kind : undefined;
       if (reviewed === "person") {
         return [{ by: "person", review: String(review.id), scope, outcome: String(review.outcome), ...optional("against", releasable2(review.against)), flags }];
       }
@@ -31526,7 +32004,7 @@ class SourceViews {
   }
   sourceText(view) {
     const data = view.loaded.manifest.data;
-    const conversion = isObject(data.conversion) ? data.conversion : {};
+    const conversion = isObject2(data.conversion) ? data.conversion : {};
     return {
       id: view.id,
       method: view.method,
@@ -31540,7 +32018,7 @@ class SourceViews {
   }
   original(view, pages) {
     const data = view.loaded.manifest.data;
-    const original = isObject(data.original) ? data.original : {};
+    const original = isObject2(data.original) ? data.original : {};
     const all = list2(original.files);
     const kept = all.filter((f) => f.index === undefined || pages.includes(Number(f.index)));
     return {
@@ -31561,7 +32039,7 @@ class SourceViews {
             kind: String(l.kind),
             ...optional("url", releasable2(l.url, true)),
             ...optional("label", releasable2(l.label, true)),
-            ...isObject(l.compared) ? { compared: { at: String(l.compared.at), same: l.compared.sha256 === u.sha256 } } : {}
+            ...isObject2(l.compared) ? { compared: { at: String(l.compared.at), same: l.compared.sha256 === u.sha256 } } : {}
           }));
           return {
             record: String(u.id),
@@ -31592,7 +32070,7 @@ class SourceViews {
     const data = file.data;
     if (invalid2(file))
       throw new InvalidInput(`The citation record ${id} breaks a record rule, so it is not read. \`check\` explains why.`);
-    const locator = isObject(data.locator) && words3(data.locator.value) ? { label: String(data.locator.label), value: data.locator.value } : undefined;
+    const locator = isObject2(data.locator) && words3(data.locator.value) ? { label: String(data.locator.label), value: data.locator.value } : undefined;
     const cites = [data.key, data.source].filter(words3).map((name) => ({ name, found: this.named(name) }));
     const cited = cites.length > 0 && cites.every((c) => ("id" in c.found) && c.found.id === cites[0].found.id) ? cites[0].found.id : undefined;
     const pointer = releasable2(data.passage);
@@ -31607,7 +32085,7 @@ class SourceViews {
         ...optional("key", releasable2(data.key)),
         ...optional("source", releasable2(data.source)),
         ...optional("quotation", releasable2(data.quotation)),
-        ...optional("sentence", releasable2(isObject(data.sentence) ? data.sentence.text : undefined))
+        ...optional("sentence", releasable2(isObject2(data.sentence) ? data.sentence.text : undefined))
       },
       passages: pointer ? [{ passage: pointer }] : []
     };
@@ -31679,7 +32157,7 @@ class SourceViews {
       found.push(`the chapter's key ${said(cited.key)} ${named && "problem" in named ? named.problem : "names no source"}`);
     else if (!this.supports(named.id, String(passage.source)))
       found.push(`the chapter's key ${said(cited.key)} names neither the passage's source nor a part of it`);
-    const stored = isObject(passage.locator) ? passage.locator : {};
+    const stored = isObject2(passage.locator) ? passage.locator : {};
     const fits = citedPlaceFits(this.texts, passage, cited.locator);
     const within = fits === "within";
     if (!cited.locator)
@@ -31704,13 +32182,13 @@ class SourceViews {
     return { works: [named.id, ...container ? [container] : []] };
   }
   quotation(id) {
-    const listed = this.quotations.filter((q) => isObject(q) && q.id === id);
+    const listed = this.quotations.filter((q) => isObject2(q) && q.id === id);
     if (listed.length !== 1) {
       throw new InvalidInput(listed.length === 0 ? `report/report.json lists no quotation ${id}.` : `report/report.json lists the quotation ${id} more than once.`);
     }
     const spec = listed[0];
     const entries = Array.isArray(spec.passages) ? spec.passages : [];
-    if (!words3(spec.cites) || entries.length === 0 || !entries.every((p) => isObject(p) && words3(p.passage))) {
+    if (!words3(spec.cites) || entries.length === 0 || !entries.every((p) => isObject2(p) && words3(p.passage))) {
       throw new InvalidInput(`The quotation ${id} in report/report.json needs "cites" (a key) and "passages" (each with a passage ID).`);
     }
     const pointers = entries.map((p) => ({
@@ -31754,7 +32232,7 @@ var takesPart = (file) => !file.problems.some((p) => p.reason === "record_invali
 var markBroken = (file) => file.problems.some((p) => p.reason === "record_invalid" && /^\/(created|review)(\/|$)/.test(p.field));
 function isReviewed(file) {
   const review = file.data?.review;
-  return isObject(review) && review.state === "reviewed" && !markBroken(file) && review.content_sha256 === itemOf(file).content_sha256;
+  return isObject2(review) && review.state === "reviewed" && !markBroken(file) && review.content_sha256 === itemOf(file).content_sha256;
 }
 var notesById = (corpus) => once(corpus, "notes in effect by ID", () => new Map(activeRecords(corpus, "note").toReversed().map((n) => [idOf(n), n])));
 function linksInEffect(corpus, claim) {
@@ -31834,11 +32312,11 @@ function annotate(corpus, results) {
         return [];
       if (note.compared !== undefined) {
         const now = comparedOf(found);
-        const then = isObject(note.compared) ? note.compared : {};
+        const then = isObject2(note.compared) ? note.compared : {};
         if (!now || Object.entries(now).some(([k, v]) => then[k] !== v))
           return [];
       }
-      const by = isObject(note.written) && isObject(note.written.by) ? note.written.by : {};
+      const by = isObject2(note.written) && isObject2(note.written.by) ? note.written.by : {};
       return [{ id: idOf(file), effect: String(note.effect), by: `${String(by.kind)} ${String(by.name)}`, person: by.kind === "person", reason: String(note.reason) }];
     });
     if (applying.length === 0)
@@ -31956,7 +32434,7 @@ function manuscriptFileResults(corpus) {
 }
 
 // packages/core/src/checks/metadata.ts
-var list3 = (value) => Array.isArray(value) ? value.filter(isObject) : [];
+var list3 = (value) => Array.isArray(value) ? value.filter(isObject2) : [];
 var text = (value) => typeof value === "string" && value !== "" ? value : undefined;
 var foldName = (value) => value.replace(/(\p{L})[-\u2010]\s*\n\s*(?=\p{Ll})/gu, "$1").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/(?<=\p{L})(?=\p{N})/gu, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 var holds = (within, words) => words !== "" && ` ${within} `.includes(` ${words} `);
@@ -31990,7 +32468,7 @@ function setVolume(lookup) {
   } catch {
     return;
   }
-  const stated = isObject(value) ? text(value.volume) : undefined;
+  const stated = isObject2(value) ? text(value.volume) : undefined;
   if (!stated)
     return;
   const years = /\(([^()]*)\)\s*$/.exec(stated)?.[1]?.match(/(?<!\d)1[5-9]\d\d(?!\d)|(?<!\d)20\d\d(?!\d)/g) ?? [];
@@ -32026,9 +32504,9 @@ function compareLookup(record, lookup) {
   judge("venue", record.venue, catalogue.venue ?? "", () => titlesMatch(record.venue, catalogue.venue));
   return out;
 }
-var foundLookups = (corpus, source) => newest(lookupsOf(corpus, source)).filter((l) => l.data.outcome === "found" && isObject(l.data.found));
+var foundLookups = (corpus, source) => newest(lookupsOf(corpus, source)).filter((l) => l.data.outcome === "found" && isObject2(l.data.found));
 var lookupName = (lookup) => {
-  const identifier = isObject(lookup.data.identifier) ? lookup.data.identifier : {};
+  const identifier = isObject2(lookup.data.identifier) ? lookup.data.identifier : {};
   return `the ${String(lookup.data.resolver)} record of ${String(identifier.scheme)}:${String(identifier.value)} (${idOf(lookup)})`;
 };
 function corroboration(corpus, source, record, field) {
@@ -32039,14 +32517,14 @@ function corroboration(corpus, source, record, field) {
 }
 var coverageLine = (value) => meta4("coverage", value);
 function describe(source) {
-  const title = isObject(source.title) ? text(source.title.value) : undefined;
-  const names = list3(source.contributions).filter((c) => c.role === "author" || c.role === "editor").map((c) => isObject(c.as_printed) ? c.as_printed : {});
+  const title = isObject2(source.title) ? text(source.title.value) : undefined;
+  const names = list3(source.contributions).filter((c) => c.role === "author" || c.role === "editor").map((c) => isObject2(c.as_printed) ? c.as_printed : {});
   const authors = names.flatMap((name) => text(name.family) ?? text(name.literal) ?? []);
   const bodies = names.flatMap((name) => text(name.family) === undefined ? text(name.literal) ?? [] : []);
-  const year = isObject(source.issued) ? /\d{4}/.exec(String(source.issued.edtf ?? ""))?.[0] : undefined;
+  const year = isObject2(source.issued) ? /\d{4}/.exec(String(source.issued.edtf ?? ""))?.[0] : undefined;
   const bib = (name) => {
     const field = list3(source.bib).find((b) => b.name === name);
-    return field && isObject(field.value) ? text(field.value.value) : undefined;
+    return field && isObject2(field.value) ? text(field.value.value) : undefined;
   };
   const venue = bib("container-title");
   const collection = bib("collection-title");
@@ -32063,7 +32541,7 @@ var meta4 = (name, value) => ({ name, class: "metadata", value });
 var location2 = (name, value) => ({ name, class: "location", value });
 var headedBy = (part, words) => part.part.blocks.some((b) => b.role === "heading" && b.level === "1" && holds(foldName(blockText(b)), words));
 function titlePages(view, title) {
-  const identity = isObject(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
+  const identity = isObject2(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
   const named = Array.isArray(identity.title_pages) ? identity.title_pages.map(Number) : [];
   const opening = view.parts.filter((p) => p.streams.main !== "" || p.streams.furniture !== "").slice(0, 2);
   const parts = named.length > 0 ? view.parts.filter((p) => named.includes(p.index)) : view.parts.filter((p) => opening.includes(p) || headedBy(p, foldName(title)));
@@ -32073,13 +32551,13 @@ ${p.streams.main}`).join(`
   return { indexes: parts.map((p) => p.index), text: foldName(raw), raw };
 }
 var WEB_TYPES = ["text/html", "application/xhtml+xml"];
-var isWebManifest = (data) => isObject(data.conversion) && data.conversion.method === "markup" && isObject(data.original) && list3(data.original.files).some((f) => WEB_TYPES.includes(String(f.media_type)));
+var isWebManifest = (data) => isObject2(data.conversion) && data.conversion.method === "markup" && isObject2(data.original) && list3(data.original.files).some((f) => WEB_TYPES.includes(String(f.media_type)));
 var isWebPage = (view) => isWebManifest(view.loaded.manifest.data);
 var headingsOf = (part) => part.part.blocks.filter((b) => b.role === "heading").map((b) => ({ text: blockText(b), top: b.level === "1" }));
 var unnumbered = (heading) => heading.replace(/^(?:\d+(?:\.\d+)*\.?|\p{Lu}(?:\.\d+)+\.?)\s+/u, "");
 var shows = (heading, title) => heading.top ? titlesMatch(heading.text, title) || holds(foldName(heading.text), foldName(title)) : [heading.text, unnumbered(heading.text)].some((t) => titlesMatch(t, title));
 function ownPages(view, title) {
-  const identity = isObject(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
+  const identity = isObject2(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
   const named = Array.isArray(identity.title_pages) ? identity.title_pages.map(Number) : [];
   const opening = view.parts.filter((p) => p.streams.main !== "").slice(0, 2);
   const parts = named.length > 0 ? view.parts.filter((p) => named.includes(p.index)) : view.parts.filter((p) => opening.includes(p) || headingsOf(p).some((h) => h.top || title !== "" && shows(h, title)));
@@ -32108,7 +32586,7 @@ function sharedTitles(corpus) {
     const originals = new Map;
     for (const loaded of corpus.texts.values()) {
       const data = loaded.manifest.data;
-      const title = isObject(data.identity) ? text(data.identity.title) : undefined;
+      const title = isObject2(data.identity) ? text(data.identity.title) : undefined;
       if (title === undefined || isRetired(data) || !isWebManifest(data))
         continue;
       const files = list3(data.original.files).map((f) => String(f.sha256)).join(" ");
@@ -32132,7 +32610,7 @@ function imprintYears(text) {
   });
 }
 function againstCopy(record, view, shared = () => false) {
-  const identity = isObject(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
+  const identity = isObject2(view.loaded.manifest.data.identity) ? view.loaded.manifest.data.identity : {};
   const web = isWebPage(view);
   const pages = web ? ownPages(view, record.title ?? "") : titlePages(view, record.title ?? "");
   const statuses = new Map;
@@ -32240,7 +32718,7 @@ function sourceMetaResults(corpus, texts = new SourceTexts(corpus)) {
 }
 var score = (statuses) => [...statuses.values()].reduce((n, s) => n + (s === "differs" ? 100 : s === "not_found" ? 1 : 0), 0);
 var lookupsOf = (corpus, source) => [...activeWhere(corpus, "resolution", "source", source)].sort((a, b) => String(b.data.queried_at).localeCompare(String(a.data.queried_at)) || (a.path < b.path ? -1 : 1));
-var identifierKey = (value) => isObject(value) ? `${String(value.scheme).toLowerCase()}:${String(value.value).toLowerCase()}` : "";
+var identifierKey = (value) => isObject2(value) ? `${String(value.scheme).toLowerCase()}:${String(value.value).toLowerCase()}` : "";
 var newest = (lookups) => {
   const seen = new Map;
   for (const l of lookups) {
@@ -32321,7 +32799,7 @@ function identifierResults(corpus, texts = new SourceTexts(corpus)) {
       return result({ ...parts, outcome: "fail", reason: "not_found", evidence });
     if (lookup.data.outcome !== "found")
       return uncompared("lookup_error", "identifiers whose saved lookup could not be read", evidence);
-    const theirs = isObject(lookup.data.found) ? text(lookup.data.found.title) : undefined;
+    const theirs = isObject2(lookup.data.found) ? text(lookup.data.found.title) : undefined;
     const mine = describe(source.data).title;
     if (!theirs || !mine)
       return uncompared("lookup_silent", "identifiers with no title on one side to compare", evidence);
@@ -32332,10 +32810,10 @@ function identifierResults(corpus, texts = new SourceTexts(corpus)) {
 }
 
 // packages/core/src/checks/constructs.ts
-var list4 = (value) => Array.isArray(value) ? value.filter(isObject) : [];
+var list4 = (value) => Array.isArray(value) ? value.filter(isObject2) : [];
 var strings2 = (value) => Array.isArray(value) ? value.filter((v) => typeof v === "string") : [];
 var filled = (value) => typeof value === "string" && value.trim() !== "" ? value : undefined;
-var labelOf2 = (construct) => isObject(construct.label) ? filled(construct.label.value) : undefined;
+var labelOf2 = (construct) => isObject2(construct.label) ? filled(construct.label.value) : undefined;
 var unreadableSource = (corpus, id) => corpus.records.some((f) => (f.state === "unreadable" || f.state === "version_unsupported") && f.path === `records/sources/${id}.json`);
 function constructCompleteResults(corpus) {
   const check = "construct.complete";
@@ -32347,7 +32825,7 @@ function constructCompleteResults(corpus) {
     const label = labelOf2(data);
     if (label)
       evidence.push({ name: "construct_label", class: "manuscript", value: label });
-    if (Array.isArray(data.origins) && isObject(data.created) && isObject(data.created.by) && data.created.by.kind === "model" && !isReviewed(construct)) {
+    if (Array.isArray(data.origins) && isObject2(data.created) && isObject2(data.created.by) && data.created.by.kind === "model" && !isReviewed(construct)) {
       evidence.push({ name: "review_mark", class: "metadata", value: "a model suggested this from the chapter, and it is unreviewed" });
     }
     if (ownership) {
@@ -32389,7 +32867,7 @@ function constructCompleteResults(corpus) {
 }
 function formsOf(name, variants) {
   const out = [];
-  if (isObject(name)) {
+  if (isObject2(name)) {
     const part = (key) => typeof name[key] === "string" ? String(name[key]) : "";
     const family = [part("particle"), part("family")].filter(Boolean).join(" ");
     out.push(part("literal"), part("family"), family);
@@ -32404,7 +32882,7 @@ function formsOf(name, variants) {
   return [...new Set(out.map(foldName).filter((form) => form.length > 1))];
 }
 var shownName = (name) => {
-  if (!isObject(name))
+  if (!isObject2(name))
     return "";
   if (typeof name.literal === "string")
     return name.literal;
@@ -32707,6 +33185,100 @@ function constructCreditResults(corpus) {
   return out;
 }
 
+// packages/core/src/checks/catalog.ts
+function revertResults(corpus) {
+  const found = corpus.catalogRevert;
+  if (!found)
+    return [];
+  const check = "catalog.revert_resurrected";
+  if ("unverifiable" in found) {
+    return [result({
+      check,
+      outcome: "unverifiable",
+      reason: "history_unavailable",
+      subject: "catalog",
+      locus: "catalog",
+      evidence: [{ name: "catalog", class: "location", value: "catalog" }]
+    })];
+  }
+  return found.findings.map((finding) => result({
+    check,
+    outcome: "fail",
+    reason: "reverted_line",
+    subject: finding.id,
+    locus: `${finding.head}:${finding.digest}:${finding.revert}`,
+    evidence: [
+      { name: "head", class: "metadata", value: finding.head },
+      { name: "digest", class: "metadata", value: finding.digest },
+      { name: "location", class: "location", value: finding.path },
+      { name: "revert", class: "metadata", value: finding.revert },
+      { name: "inspect", class: "metadata", value: `Read ${finding.path} and look up the current head ${finding.head} in catalog/.` }
+    ]
+  }));
+}
+function catalogCompleteness(corpus) {
+  const catalog = corpus.catalog;
+  if (!catalog)
+    return [];
+  const check = "catalog.incomplete";
+  const legacy = corpus.catalogFiles.length === 0 && corpus.records.some((file) => /^records\/.*\.json$/.test(file.path));
+  const findings = catalog.problems.map(({ path, detail, id, loss }) => {
+    const save = catalog.saves.find((save) => save.add.includes(path));
+    return result({
+      check,
+      outcome: "fail",
+      reason: save ? "pending_save" : "missing_or_invalid",
+      subject: id ?? path,
+      locus: `${path}:${detail}`,
+      evidence: [
+        { name: "location", class: "location", value: path },
+        { name: "problem", class: "metadata", value: detail },
+        ...loss ? [
+          { name: "removed_by", class: "metadata", value: loss.commit },
+          { name: "restore", class: "metadata", value: `${legacy ? "If a Git revert restored the legacy layout, undo that revert before restoring segments. " : ""}Restore ${loss.path} from the Git parent of ${loss.commit} with blob ${loss.blob}, then commit the repair.` }
+        ] : [],
+        ...save ? [{ name: "pending_save", class: "metadata", value: save.id }] : []
+      ]
+    });
+  });
+  for (const { path, rule } of catalog.ignored?.() ?? [])
+    findings.push(result({
+      check,
+      outcome: "fail",
+      reason: "ignored_segment",
+      subject: path,
+      locus: path,
+      evidence: [{ name: "location", class: "location", value: path }, { name: "ignore_rule", class: "metadata", value: rule }]
+    }));
+  if (catalog.unverifiable)
+    findings.push(result({
+      check,
+      outcome: "unverifiable",
+      reason: "history_unavailable",
+      subject: "catalog",
+      locus: "catalog"
+    }));
+  if (findings.length === 0)
+    findings.push(result({ check, outcome: "pass", subject: "catalog", locus: "catalog" }));
+  return findings;
+}
+function recordClashes(corpus) {
+  const catalog = corpus.catalog;
+  if (!catalog)
+    return [];
+  const check = "record.clash";
+  return [...versionsById(catalog.heads)].flatMap(([id, versions]) => {
+    const evidence = versions.map((head) => ({
+      name: "head",
+      class: "location",
+      value: `${head.digest} at ${head.path}:${head.row}`
+    }));
+    if (versions.length > 1)
+      return [result({ check, outcome: "fail", reason: "multiple_heads", subject: id, locus: id, evidence })];
+    return catalog.unverifiable || catalog.problems.length > 0 ? [] : [result({ check, outcome: "pass", subject: id, locus: id, evidence })];
+  });
+}
+
 // packages/core/src/checks/documents.ts
 var CHECK3 = "document.sentence";
 var plainQuotes = (text) => text.replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[\u201C\u201D\u201E\u201F]/g, '"');
@@ -32844,7 +33416,7 @@ var documentPlacements = (corpus) => once(corpus, "document placements", () => {
 });
 var sentenceOf = (citation) => {
   const { sentence } = citation.data;
-  return isObject(sentence) && typeof sentence.text === "string" ? sentence.text : "";
+  return isObject2(sentence) && typeof sentence.text === "string" ? sentence.text : "";
 };
 function documentResults(corpus) {
   const out = corpus.documents().roots.filter((r) => r.paths.length === 0).map((r) => result({
@@ -32867,7 +33439,7 @@ function documentResults(corpus) {
       subject: id,
       locus: `${id}#document`,
       item: itemOf(citation),
-      ...isObject(bound) && typeof bound.sha256 === "string" ? { sentence: { text: sentence, sha256: bound.sha256 } } : {}
+      ...isObject2(bound) && typeof bound.sha256 === "string" ? { sentence: { text: sentence, sha256: bound.sha256 } } : {}
     };
     const where = [at3("document", placed.path), at3("citation_file", citation.path)];
     const shown = { name: "sentence", class: "manuscript", value: sentence };
@@ -33751,7 +34323,7 @@ var trimOf = (corpus) => {
 };
 function printThreshold(corpus) {
   const style = corpus.settings.data?.book_style;
-  const stated = isObject(style) ? style.print_threshold_ppi : undefined;
+  const stated = isObject2(style) ? style.print_threshold_ppi : undefined;
   return typeof stated === "number" && Number.isSafeInteger(stated) && stated > 0 ? { ppi: stated, set: true } : { ppi: DEFAULT_PRINT_THRESHOLD, set: false };
 }
 var IMAGE_PROBLEMS = {
@@ -33897,7 +34469,7 @@ var said2 = (value) => typeof value === "string" && value.trim() !== "";
 function permissionField(record) {
   if (said2(record.permission))
     return "permission";
-  const rights = isObject(record.rights) ? record.rights : {};
+  const rights = isObject2(record.rights) ? record.rights : {};
   return said2(rights.permission_note) ? "rights.permission_note" : said2(rights.license) ? "rights.license" : undefined;
 }
 function recorded(corpus, check, reason, field) {
@@ -34000,7 +34572,7 @@ function inactiveClaimResults(corpus) {
       const retired = !live.has(id) && claim?.data?.kind === "claim" && isRetired(claim.data);
       if (!live.has(id) && !retired)
         return [];
-      const why = retired && isObject(claim.data.retired) ? claim.data.retired : undefined;
+      const why = retired && isObject2(claim.data.retired) ? claim.data.retired : undefined;
       const evidence = [
         ...markedAt(chapter, mark),
         { name: "points_at", class: "location", value: id },
@@ -34165,7 +34737,7 @@ function listedReviewers(corpus) {
 }
 function personActors(value, type, path = "") {
   const fields = TYPES[type];
-  if (!fields || !isObject(value))
+  if (!fields || !isObject2(value))
     return [];
   if (type === "Actor")
     return value.kind === "person" && typeof value.name === "string" ? [{ field: path, name: value.name }] : [];
@@ -34209,7 +34781,7 @@ function reviewerResults(corpus) {
 // packages/core/src/checks/removal.ts
 var chosenAt = (choice) => {
   const { chosen } = choice.data;
-  const at = isObject(chosen) ? Date.parse(String(chosen.at)) : Number.NaN;
+  const at = isObject2(chosen) ? Date.parse(String(chosen.at)) : Number.NaN;
   return Number.isNaN(at) ? 0 : at;
 };
 function latestByCitation(corpus) {
@@ -34276,7 +34848,7 @@ function component(value) {
 }
 function targetsOf(entry) {
   return [entry.geometry, ...entry.earlier].flatMap((geometry) => (Array.isArray(geometry.positions) ? geometry.positions : []).flatMap((p) => {
-    if (!isObject(p))
+    if (!isObject2(p))
       return [];
     const [lat, lon] = [component(p.lat), component(p.lon)];
     return lat && lon ? [{ lat, lon }] : [];
@@ -34640,15 +35212,15 @@ var present = (text, figure) => {
   return new RegExp(`(?<![\\d]|\\d[.,])${bare}(?![\\d]|[.,]\\d)${percent}`, "iu").test(text);
 };
 var str = (value) => typeof value === "string" && value !== "" ? [value] : [];
-var valueOf2 = (field) => isObject(field) ? str(field.value) : [];
+var valueOf2 = (field) => isObject2(field) ? str(field.value) : [];
 function namesOf(corpus, texts, source) {
   const data = source.data;
-  const bib = (Array.isArray(data.bib) ? data.bib.filter(isObject) : []).filter((b) => b.name === "container-title" || b.name === "title-short").flatMap((b) => valueOf2(b.value));
+  const bib = (Array.isArray(data.bib) ? data.bib.filter(isObject2) : []).filter((b) => b.name === "container-title" || b.name === "title-short").flatMap((b) => valueOf2(b.value));
   const id = idOf(source);
   const captured = [...activeWhere(corpus, "upstream", "source", id)].flatMap((u) => str(u.data.version));
   const converted = texts.idsOf(id).flatMap((text) => {
     const original = corpus.texts.get(text).manifest.data.original;
-    return isObject(original) ? str(original.version) : [];
+    return isObject2(original) ? str(original.version) : [];
   });
   return { names: [...valueOf2(data.title), ...bib], versions: [...new Set([...captured, ...converted])] };
 }
@@ -34887,7 +35459,7 @@ function originalResults(corpus, tools, fresh = new Map) {
     const runs = reconversions(corpus, id);
     if (upstreams.length === 0 && runs.length === 0)
       return [];
-    const files = isObject(data.original) && Array.isArray(data.original.files) ? data.original.files.filter(isObject) : [];
+    const files = isObject2(data.original) && Array.isArray(data.original.files) ? data.original.files.filter(isObject2) : [];
     const shared = {
       check,
       subject: subjectOf(text.manifest),
@@ -34933,10 +35505,10 @@ function originalResults(corpus, tools, fresh = new Map) {
     if (!run) {
       return [result({ ...shared, outcome: "unverifiable", reason: "comparison_stale", locus: id, evidence: [...evidence, at5("comparison_file", runs[0].path)] })];
     }
-    const pages = (Array.isArray(run.data.pages) ? run.data.pages : []).filter(isObject);
+    const pages = (Array.isArray(run.data.pages) ? run.data.pages : []).filter(isObject2);
     const differing = pages.filter((p) => Number(p.differing_words) > 0);
     if (differing.length > 0) {
-      const shown = differing.slice(0, 5).flatMap((p) => (Array.isArray(p.differences) ? p.differences : []).filter(isObject).slice(0, 2).flatMap((d) => [
+      const shown = differing.slice(0, 5).flatMap((p) => (Array.isArray(p.differences) ? p.differences : []).filter(isObject2).slice(0, 2).flatMap((d) => [
         { name: `committed_reading_at_index_${String(p.index)}`, class: "source_text", value: String(d.reading) },
         { name: `fresh_reading_at_index_${String(p.index)}`, class: "source_text", value: String(d.other) }
       ]));
@@ -35162,6 +35734,9 @@ var IMPLEMENTED_CHECKS = {
   "document.sentence": documentResults,
   "restricted.leak": (c, x) => guardedRestricted(c, x.restricted ?? NO_STORE),
   "coordinate.stray": coordinateResults,
+  "catalog.incomplete": catalogCompleteness,
+  "catalog.revert_resurrected": revertResults,
+  "record.clash": recordClashes,
   "image.alt": altResults,
   "image.credit": creditResults,
   "image.metadata": metadataResults,
@@ -35175,7 +35750,7 @@ class InvalidInput extends Error {
 
 // packages/core/src/passages.ts
 var addressText = (text, anchor) => `${text}/${anchor.map((a) => `${a.index}:${a.stream}:${a.start}-${a.end}`).join("+")}`;
-var anchorsOf = (passage) => Array.isArray(passage.anchor) ? passage.anchor.filter(isObject) : [];
+var anchorsOf = (passage) => Array.isArray(passage.anchor) ? passage.anchor.filter(isObject2) : [];
 function textAt(texts, passage) {
   const view = texts.view(String(passage.text));
   const anchor = anchorsOf(passage);
@@ -35199,7 +35774,7 @@ function layoutAt(view, passage) {
   return layoutOf(view, stream, place(anchor[0].index, anchor[0].start), place(last.index, last.end));
 }
 function passageQuotation(texts, passage) {
-  const exact = isObject(passage.quote) ? String(passage.quote.exact) : "";
+  const exact = isObject2(passage.quote) ? String(passage.quote.exact) : "";
   const at = textAt(texts, passage);
   return quotationText(exact, at.state === "ok" && at.text === exact ? layoutAt(at.view, passage) : recordedLayout(passage) ?? []);
 }
@@ -35219,7 +35794,7 @@ function without(source, field, value) {
 }
 function onlyAdded(source, bound) {
   let state = source;
-  for (const change of (Array.isArray(source.changes) ? source.changes.filter(isObject) : []).reverse()) {
+  for (const change of (Array.isArray(source.changes) ? source.changes.filter(isObject2) : []).reverse()) {
     const field = String(change.field);
     if (!field.startsWith("bib.") && field !== "authors" && !SOURCE_BINDING_FIELDS.includes(field))
       continue;
@@ -35324,17 +35899,17 @@ function dependants(corpus, texts = new SourceTexts(corpus)) {
     if (source) {
       follow(source, walk, [], seen);
       if (passage === undefined) {
-        const since = record ? String(isObject(record.created) ? record.created.at : "") : undefined;
+        const since = record ? String(isObject2(record.created) ? record.created.at : "") : undefined;
         for (const file of filesBySource.get(source) ?? []) {
           const retired = file.data.retired;
           if (since === undefined) {
             walk.reached++;
-            if (isObject(retired))
+            if (isObject2(retired))
               unfollowed.push(file);
             continue;
           }
           walk.reached++;
-          if (!isObject(retired) || !isObject(retired.stamp) || Date.parse(String(retired.stamp.at)) < Date.parse(since))
+          if (!isObject2(retired) || !isObject2(retired.stamp) || Date.parse(String(retired.stamp.at)) < Date.parse(since))
             continue;
           if (!walk.changes.some((c) => c.record === file)) {
             walk.changes.push({ reason: "depends_on_retired", record: file, what: "retired source file", through: [source] });
@@ -35367,13 +35942,13 @@ function changedResults(corpus, texts = new SourceTexts(corpus)) {
       evidence.push({
         name: "change",
         class: "metadata",
-        value: change.reason === "depends_on_retired" && isObject(retired) && isObject(retired.stamp) ? `${change.what} on ${String(retired.stamp.at)}: ${String(retired.reason)}${typeof retired.replaced_by === "string" ? ` (replaced by ${retired.replaced_by})` : ""}` : change.what
+        value: change.reason === "depends_on_retired" && isObject2(retired) && isObject2(retired.stamp) ? `${change.what} on ${String(retired.stamp.at)}: ${String(retired.reason)}${typeof retired.replaced_by === "string" ? ` (replaced by ${retired.replaced_by})` : ""}` : change.what
       });
       const path = change.through.filter((id) => id !== (file ? idOf(file) : subject));
       if (path.length > 0)
         evidence.push({ name: "reached_through", class: "location", value: path.join(", ") });
     }
-    const sentence = use ? use.sentence : isObject(data.sentence) && typeof data.sentence.text === "string" && typeof data.sentence.sha256 === "string" ? { text: data.sentence.text, sha256: data.sentence.sha256 } : undefined;
+    const sentence = use ? use.sentence : isObject2(data.sentence) && typeof data.sentence.text === "string" && typeof data.sentence.sha256 === "string" ? { text: data.sentence.text, sha256: data.sentence.sha256 } : undefined;
     const item = use ? use.item : itemOf(file);
     const reason = ["depends_on_retired", "text_changed", "source_details_changed"].find((r) => walk.changes.some((c) => c.reason === r)) ?? (walk.unread ? "record_unreadable" : unfollowed ? "retired_text_not_followed" : undefined);
     const coverage = reason === "retired_text_not_followed";
@@ -35416,7 +35991,7 @@ function currentSource(corpus, id) {
   while (file?.data?.kind === "source" && isRetired(file.data) && !seen.has(idOf(file))) {
     seen.add(idOf(file));
     const retired = file.data.retired;
-    file = isObject(retired) && typeof retired.replaced_by === "string" ? corpus.byId.get(retired.replaced_by) : undefined;
+    file = isObject2(retired) && typeof retired.replaced_by === "string" ? corpus.byId.get(retired.replaced_by) : undefined;
   }
   return file?.data?.kind === "source" && !isRetired(file.data) ? file : undefined;
 }
@@ -35555,7 +36130,7 @@ function chapterOf(data) {
 }
 var at6 = (name, value) => ({ name, class: "location", value });
 var positionOf = (path, place) => at6("manuscript_position", `${path}, line ${place.line}, column ${place.column}`);
-var sentenceIn = (data) => isObject(data.sentence) && typeof data.sentence.text === "string" && typeof data.sentence.sha256 === "string" ? { text: data.sentence.text, sha256: data.sentence.sha256 } : undefined;
+var sentenceIn = (data) => isObject2(data.sentence) && typeof data.sentence.text === "string" && typeof data.sentence.sha256 === "string" ? { text: data.sentence.text, sha256: data.sentence.sha256 } : undefined;
 function fromRecords(corpus, out, skip = () => false) {
   const uses = [];
   for (const { citation, key, matches } of resolveCitations(corpus)) {
@@ -35575,7 +36150,7 @@ function fromRecords(corpus, out, skip = () => false) {
       claims,
       item: itemOf(citation),
       ...key !== undefined ? { key } : {},
-      ...isObject(data.locator) ? { locator: data.locator } : {},
+      ...isObject2(data.locator) ? { locator: data.locator } : {},
       ...sentence ? { sentence } : {}
     };
     uses.push(use);
@@ -35586,12 +36161,12 @@ function fromRecords(corpus, out, skip = () => false) {
   const sharing = new Map;
   for (const use of uses) {
     const { sentence } = use.record.data;
-    if (isObject(sentence))
+    if (isObject2(sentence))
       sharing.set(sentence.sha256, (sharing.get(sentence.sha256) ?? 0) + 1);
   }
   for (const use of uses) {
     const { sentence, quotation } = use.record.data;
-    if (!isObject(sentence) || typeof sentence.text !== "string")
+    if (!isObject2(sentence) || typeof sentence.text !== "string")
       continue;
     out.sentences.push({
       uses: [use],
@@ -35614,7 +36189,7 @@ function ordinals() {
 }
 function keptHyphensOf(corpus, chapter) {
   const created = corpus.byId.get(chapter)?.data?.created;
-  if (!isObject(created) || typeof created.import !== "string")
+  if (!isObject2(created) || typeof created.import !== "string")
     return;
   const words = corpus.byId.get(created.import)?.data?.kept_hyphen_words;
   return Array.isArray(words) && words.length > 0 ? words.map(String) : undefined;
@@ -35725,7 +36300,7 @@ var cited = (corpus) => once(corpus, "cited", () => {
 var SUPPORT_PROMPTS = new Set(["support/1"]);
 var SUPPORTING = new Set(["supports", "partly_supports"]);
 var claimText = (claim) => typeof claim.data.text === "string" ? claim.data.text : "";
-var exactOf = (passage) => isObject(passage.quote) && typeof passage.quote.exact === "string" ? passage.quote.exact : "";
+var exactOf = (passage) => isObject2(passage.quote) && typeof passage.quote.exact === "string" ? passage.quote.exact : "";
 var claimsById = (corpus) => once(corpus, "claims in effect by ID", () => new Map(activeRecords(corpus, "claim").toReversed().map((c) => [idOf(c), c])));
 var citedClaims = (corpus) => once(corpus, "cited claims", () => {
   const claims = claimsById(corpus);
@@ -35853,7 +36428,7 @@ function claimSupport(corpus, texts) {
 }
 function linkWords(link) {
   const created = link.attestation.data.created;
-  const by = isObject(created) && isObject(created.by) ? created.by : {};
+  const by = isObject2(created) && isObject2(created.by) ? created.by : {};
   const chosen = by.kind === "model" ? ", so the choice of this passage is that model's judgment" : "";
   return `${idOf(link.attestation)} (stance ${link.stance}${link.note ? `, through note ${idOf(link.note)}` : ""}), ` + `written by ${String(by.kind)} ${String(by.name)}${chosen}${isReviewed(link.attestation) ? "" : "; unreviewed"}`;
 }
@@ -35882,9 +36457,9 @@ function judged(name, record) {
   ];
 }
 function retiredWords(record) {
-  const retired = isObject(record.file.data.retired) ? record.file.data.retired : {};
-  const stamp = isObject(retired.stamp) ? retired.stamp : {};
-  const by = isObject(stamp.by) ? stamp.by : {};
+  const retired = isObject2(record.file.data.retired) ? record.file.data.retired : {};
+  const stamp = isObject2(retired.stamp) ? retired.stamp : {};
+  const by = isObject2(stamp.by) ? stamp.by : {};
   return `${verdictWords(record)}; retired on ${String(stamp.at)} by ${String(by.kind)} ${String(by.name)}: ${String(retired.reason)}`;
 }
 function pairResult(pair, where, unreadable) {
@@ -35893,7 +36468,7 @@ function pairResult(pair, where, unreadable) {
   const passage = pair.passage;
   const record = passage.record?.data;
   const text = typeof claim.data.text === "string" ? claim.data.text : "";
-  const quote = record && isObject(record.quote) && typeof record.quote.exact === "string" ? record.quote.exact : undefined;
+  const quote = record && isObject2(record.quote) && typeof record.quote.exact === "string" ? record.quote.exact : undefined;
   const negative = pair.current.filter((r) => r.verdict !== "supported");
   const evidence = [
     ...where,
@@ -36046,6 +36621,9 @@ var CHECKS_WITHOUT_STATE = {
   "meta.resolver": "reads saved catalogue lookups",
   "id.resolves": "reads saved catalogue lookups",
   "coordinate.stray": "reads research notes",
+  "catalog.incomplete": "reads the checkout and its git history",
+  "catalog.revert_resurrected": "reads git history",
+  "record.clash": "reports the versions of records withheld from the explorer",
   "restricted.leak": "reads the restricted store outside the project, which nothing made from records reads"
 };
 var CHAPTER_FILE = /^manuscript\/(chp-[0-9a-z]+)\.md(?=$|, line )/;
@@ -36074,7 +36652,7 @@ function recordStates(corpus) {
     add(item.record, "unreviewed");
   for (const file of corpus.records.filter(live)) {
     const id = idOf(file);
-    if (isObject(file.data.review) && !isReviewed(file))
+    if (isObject2(file.data.review) && !isReviewed(file))
       add(id, "unreviewed");
     const retired = file.references.some((r) => {
       if (/^\/(legacy|retired)\//.test(r.field))
@@ -36086,7 +36664,7 @@ function recordStates(corpus) {
       add(id, "retired_link");
   }
   const context = { texts: new SourceTexts(corpus), tools: {} };
-  const left = Object.entries(CHECKS_WITHOUT_STATE).map(([check, why]) => ({ check, why }));
+  const left = Object.entries(CHECKS_WITHOUT_STATE).filter(([check]) => corpus.catalog || !check.startsWith("catalog.") && check !== "record.clash").map(([check, why]) => ({ check, why }));
   const ran = [];
   const results = STATE_CHECKS.flatMap((check) => {
     const errors = [];
@@ -36127,17 +36705,17 @@ function textOriginals(corpus) {
   const found = {};
   for (const [id, text] of corpus.texts) {
     const data = text.manifest.data;
-    if (!data || !text.usable || isRetired(data) || !isObject(data.original))
+    if (!data || !text.usable || isRetired(data) || !isObject2(data.original))
       continue;
     const original = data.original;
-    const files = (Array.isArray(original.files) ? original.files : []).filter(isObject).flatMap((f) => typeof f.sha256 === "string" && /^[0-9a-f]{64}$/.test(f.sha256) && whole(f.size) && typeof f.media_type === "string" ? [{ sha256: f.sha256, size: f.size, media_type: f.media_type, ...whole(f.index) ? { index: f.index } : {} }] : []);
+    const files = (Array.isArray(original.files) ? original.files : []).filter(isObject2).flatMap((f) => typeof f.sha256 === "string" && /^[0-9a-f]{64}$/.test(f.sha256) && whole(f.size) && typeof f.media_type === "string" ? [{ sha256: f.sha256, size: f.size, media_type: f.media_type, ...whole(f.index) ? { index: f.index } : {} }] : []);
     const entire = Array.isArray(original.files) && files.length === original.files.length;
     found[id] = {
       form: String(original.form),
       paged: data.paged === true,
       ...whole(original.page_count) ? { page_count: original.page_count } : {},
       files: entire ? files : [],
-      parts: (Array.isArray(data.pages) ? data.pages : []).filter(isObject).map((p) => Number(p.index))
+      parts: (Array.isArray(data.pages) ? data.pages : []).filter(isObject2).map((p) => Number(p.index))
     };
   }
   return found;
@@ -36773,7 +37351,7 @@ function whyNotShown(corpus, id) {
   if (!file)
     return { status: "missing", why: "no readable record has this ID" };
   if (file.data && isRetired(file.data)) {
-    const retired = isObject(file.data.retired) ? file.data.retired : {};
+    const retired = isObject2(file.data.retired) ? file.data.retired : {};
     return {
       status: "broken",
       path: file.path,
@@ -36985,7 +37563,7 @@ function argumentMapper(corpus, shown, states) {
     }
     for (const id of [...constructs].sort(compareCodePoints)) {
       const relations = shown.get(id).data.relations;
-      for (const entry of (Array.isArray(relations) ? relations : []).filter(isObject)) {
+      for (const entry of (Array.isArray(relations) ? relations : []).filter(isObject2)) {
         const target = String(entry.target);
         if (constructs.has(target))
           link(id, target, id, { relation: String(entry.type) });
@@ -37031,7 +37609,7 @@ function mapsData(corpus, projection, states) {
   };
 }
 function known2(typeName, value) {
-  if (!isObject(value))
+  if (!isObject2(value))
     return value;
   return Object.fromEntries(Object.entries(TYPES[typeName]).flatMap(([name, spec]) => {
     const item = value[name];
@@ -37078,7 +37656,7 @@ function placesMap(corpus, projection, states) {
     const restricted = maybeRestricted(data);
     const geometry = !restricted || releasedArea(data) ? data.geometry : undefined;
     if (restricted && geometry === undefined) {
-      row(isObject(data.sensitivity) && data.sensitivity.release === "area" ? "restricted_no_area" : "restricted_not_shown");
+      row(isObject2(data.sensitivity) && data.sensitivity.release === "area" ? "restricted_no_area" : "restricted_not_shown");
     } else if (sources.length === 0)
       row("untraced");
     else if (geometry === undefined || !at)
@@ -37367,7 +37945,7 @@ function sentencesOf(corpus, citation) {
   const ofRecord = (use) => {
     const data = use.record.data;
     const id = idOf(use.record);
-    const sentence = isObject(data.sentence) ? data.sentence : {};
+    const sentence = isObject2(data.sentence) ? data.sentence : {};
     const key = use.key ?? String(use.matches[0]?.data?.citation_key ?? data.source ?? "?");
     const names = use.key === undefined ? use.matches.map((s) => idOf(s)) : undefined;
     const placed = placements.get(id);
@@ -37457,7 +38035,7 @@ function trace(corpus, made, from) {
     const sources = key === "?" ? [] : names ?? (byKey.get(key) ?? []).map((s) => idOf(s));
     const out = {
       key,
-      ...isObject(locator) ? { locator: { label: String(locator.label), value: String(locator.value) } } : {},
+      ...isObject2(locator) ? { locator: { label: String(locator.label), value: String(locator.value) } } : {},
       ...live ? { record } : {},
       ...typeof live?.passage === "string" ? { passage: live.passage } : {},
       sources: []
@@ -37731,7 +38309,9 @@ function dataIdentity(corpus) {
     ...lines(unpinned(corpus), "bytes "),
     ...lines(manuscript, ""),
     ...report?.problem === undefined ? [] : [`problem ${JSON.stringify(report.problem)}`],
-    ...corpus.research.length === 0 ? [] : [`research ${corpus.research.length}`]
+    ...corpus.research.length === 0 ? [] : [`research ${corpus.research.length}`],
+    ...corpus.catalog ? [`catalog ${sha256(corpus.catalog.heads.filter((head) => corpus.byId.has(head.id)).map((head) => head.digest).sort().map((digest) => `${digest}
+`).join(""))}`] : []
   ];
   return { corpus_digest, data_identity: sha256(all.map((line) => `${line}
 `).join("")) };
@@ -37900,17 +38480,17 @@ function markdownLimits(block) {
 // packages/cite/src/captured.ts
 var words4 = (value) => typeof value === "string" && value !== "" ? value : undefined;
 var upstreamsOf = (corpus, source, original) => {
-  const hashes = new Set((Array.isArray(original.files) ? original.files.filter(isObject) : []).map((f) => f.sha256));
+  const hashes = new Set((Array.isArray(original.files) ? original.files.filter(isObject2) : []).map((f) => f.sha256));
   return corpus.records.flatMap(({ data }) => data?.kind === "upstream" && !isRetired(data) && data.source === source && hashes.has(data.sha256) ? [data] : []);
 };
 function versionOfText(corpus, text) {
   const manifest = corpus.texts.get(text)?.manifest.data;
-  const original = manifest && isObject(manifest.original) ? manifest.original : undefined;
+  const original = manifest && isObject2(manifest.original) ? manifest.original : undefined;
   if (!manifest || !original)
     return {};
   const all = [original, ...upstreamsOf(corpus, manifest.source, original)];
   const traced = all.find((r) => words4(r.version) !== undefined && words4(r.version_basis) !== undefined);
-  const file = all.map((r) => r.repository_file).find(isObject);
+  const file = all.map((r) => r.repository_file).find(isObject2);
   const commit = file ? words4(file.commit) : traced?.version_basis === "commit_address" ? words4(traced.version) : undefined;
   const path = file ? words4(file.path) : undefined;
   const captured = {
@@ -38008,7 +38588,7 @@ var INHERITED = [
   "collection-number",
   "number-of-volumes"
 ];
-var text4 = (value) => isObject(value) && typeof value.value === "string" ? value.value : typeof value === "string" ? value : undefined;
+var text4 = (value) => isObject2(value) && typeof value.value === "string" ? value.value : typeof value === "string" ? value : undefined;
 function dateParts(edtf) {
   const one = (s) => {
     const m = /^(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?$/.exec(s);
@@ -38021,10 +38601,10 @@ function dateParts(edtf) {
 }
 function names2(record) {
   const out = {};
-  for (const c of Array.isArray(record.contributions) ? record.contributions.filter(isObject) : []) {
+  for (const c of Array.isArray(record.contributions) ? record.contributions.filter(isObject2) : []) {
     const role = String(c.role);
     const printed = c.as_printed;
-    if (!NAME_ROLES.has(role) || !isObject(printed))
+    if (!NAME_ROLES.has(role) || !isObject2(printed))
       continue;
     const parts = {};
     for (const k of ["family", "given", "literal", "suffix"])
@@ -38044,36 +38624,36 @@ function own(record) {
   if (title)
     item.title = title;
   Object.assign(item, names2(record));
-  if (isObject(record.issued) && typeof record.issued.edtf === "string") {
+  if (isObject2(record.issued) && typeof record.issued.edtf === "string") {
     const date = dateParts(record.issued.edtf);
     if (date)
       item.issued = date;
   }
-  for (const d of Array.isArray(record.dates) ? record.dates.filter(isObject) : []) {
-    if (typeof d.variable === "string" && isObject(d.date) && typeof d.date.edtf === "string") {
+  for (const d of Array.isArray(record.dates) ? record.dates.filter(isObject2) : []) {
+    if (typeof d.variable === "string" && isObject2(d.date) && typeof d.date.edtf === "string") {
       const date = dateParts(d.date.edtf);
       if (date)
         item[d.variable] = date;
     }
   }
-  for (const b of Array.isArray(record.bib) ? record.bib.filter(isObject) : []) {
+  for (const b of Array.isArray(record.bib) ? record.bib.filter(isObject2) : []) {
     const value = text4(b.value);
     if (typeof b.name === "string" && value !== undefined)
       item[b.name] = value;
   }
-  for (const i of Array.isArray(record.identifiers) ? record.identifiers.filter(isObject) : []) {
+  for (const i of Array.isArray(record.identifiers) ? record.identifiers.filter(isObject2) : []) {
     if (i.scheme === "doi" && typeof i.value === "string")
       item.DOI = i.value;
     if (i.scheme === "isbn" && typeof i.value === "string")
       item.ISBN = i.value;
   }
-  const pages = (Array.isArray(record.extents) ? record.extents.filter(isObject) : []).find((e) => e.label === "page");
+  const pages = (Array.isArray(record.extents) ? record.extents.filter(isObject2) : []).find((e) => e.label === "page");
   if (pages && typeof pages.first === "string" && typeof pages.last === "string")
     item.page = `${pages.first}\u2013${pages.last}`;
   return item;
 }
 function containerOf(corpus, record) {
-  const relation = (Array.isArray(record.relations) ? record.relations.filter(isObject) : []).find((r) => r.type === "part_of");
+  const relation = (Array.isArray(record.relations) ? record.relations.filter(isObject2) : []).find((r) => r.type === "part_of");
   const target = relation ? corpus.byId.get(String(relation.target))?.data : undefined;
   return target?.kind === "source" && !isRetired(target) ? target : undefined;
 }
@@ -45372,7 +45952,7 @@ function render2(corpus, texts, spec, options = {}) {
       const why = absent ? "it is not held here" : "a part of it is missing or damaged";
       throw new ReportError(`${spec.id}: the text of ${String(passage.text)} cannot be read, so ${segment.passage} cannot be copied from it; ${why}, as \`check\` explains`);
     }
-    const recorded = isObject(passage.quote) && typeof passage.quote.exact === "string" ? passage.quote.exact : undefined;
+    const recorded = isObject2(passage.quote) && typeof passage.quote.exact === "string" ? passage.quote.exact : undefined;
     if (recorded === undefined || at.state === "ok" && at.text !== recorded) {
       throw new ReportError(`${spec.id}: the source file no longer gives the text ${segment.passage} captured`);
     }
@@ -45397,7 +45977,7 @@ function render2(corpus, texts, spec, options = {}) {
       layout = layoutAt(at.view, passage);
       if (indentLeftOut(at.view, passage, layout, recorded))
         layoutLost.add(INDENT_NOT_KEPT);
-    } else if (manifest && isObject(manifest.original) && isObject(manifest.original.repository_file)) {
+    } else if (manifest && isObject2(manifest.original) && isObject2(manifest.original.repository_file)) {
       layout = [{ role: "preformatted", start: 0, end: [...recorded].length }];
     } else {
       const kept = recordedLayout(passage);
@@ -45677,10 +46257,10 @@ function noteQuotation(corpus, texts, chapter, citation) {
   const passage = corpus.byId.get(record.passage)?.data;
   if (passage?.kind !== "passage" || isRetired(passage))
     return { problem: `the citation record names the passage ${record.passage}, and no passage in effect has that ID` };
-  const stored = isObject(passage.locator) ? passage.locator : {};
+  const stored = isObject2(passage.locator) ? passage.locator : {};
   const fits = citedPlaceFits(texts, passage, citation.locator);
-  const taken = isObject(record.created) && typeof record.created.import === "string";
-  const exact = isObject(passage.quote) ? String(passage.quote.exact) : "";
+  const taken = isObject2(record.created) && typeof record.created.import === "string";
+  const exact = isObject2(passage.quote) ? String(passage.quote.exact) : "";
   const hyphens = keptHyphensOf(corpus, chapter.id);
   if (taken && fits && chapter.quotations.some((q) => q.citation === citation && quotesWhole(exact, q.text, hyphens)))
     return {};
@@ -45779,7 +46359,7 @@ function chaptersView(corpus, include, exported) {
   };
   function placeIn(chapter, index, record) {
     const citation = chapter.citations[index];
-    const batch = isObject(record?.created) ? record.created.import : undefined;
+    const batch = isObject2(record?.created) ? record.created.import : undefined;
     if (!record || typeof batch !== "string")
       return;
     const sentence = chapter.sentences[citation.sentence];
@@ -45788,13 +46368,13 @@ function chaptersView(corpus, include, exported) {
       const claim = corpus.byId.get(id)?.data;
       if (claim?.kind !== "claim" || isRetired(claim) || !exported("Claim", id) || !Array.isArray(claim.origins))
         return [];
-      return claim.origins.filter(isObject).filter((o) => o.import === batch).flatMap((o) => releasable3(o.document_position) ?? []);
+      return claim.origins.filter(isObject2).filter((o) => o.import === batch).flatMap((o) => releasable3(o.document_position) ?? []);
     })[0];
     const batchRecord = corpus.byId.get(batch)?.data;
     const file = batchRecord?.kind === "import_batch" ? releasable3(batchRecord.original_name) : undefined;
     if (at === undefined && stated === undefined)
       return;
-    const then = isObject(record.sentence) ? record.sentence.sha256 : undefined;
+    const then = isObject2(record.sentence) ? record.sentence.sha256 : undefined;
     return {
       ...file === undefined ? {} : { file },
       ...at === undefined ? {} : { citation: at },
@@ -46098,12 +46678,12 @@ function holdsPath(value, field = "") {
     return isLocalPath(value, field.toLowerCase() === "url");
   if (Array.isArray(value))
     return value.some((one) => holdsPath(one, field));
-  return isObject(value) && Object.entries(value).some(([name, one]) => !FILE_FIELDS.has(name) && holdsPath(one, name));
+  return isObject2(value) && Object.entries(value).some(([name, one]) => !FILE_FIELDS.has(name) && holdsPath(one, name));
 }
 function wellFormed(entry) {
   const strings = (value) => value === undefined || Array.isArray(value) && value.every((v) => typeof v === "string");
   const optional = (value) => value === undefined || typeof value === "string";
-  return words5(entry.cites) && Array.isArray(entry.passages) && entry.passages.every((p) => isObject(p) && words5(p.passage) && optional(p.join) && optional(p.join_note)) && (entry.corrections === undefined || Array.isArray(entry.corrections) && entry.corrections.every((c) => isObject(c) && words5(c.was) && typeof c.now === "string" && words5(c.by) && words5(c.basis))) && strings(entry.italic) && (entry.italic ?? []).every((word) => word !== "") && strings(entry.keep_hyphens) && optional(entry.checked);
+  return words5(entry.cites) && Array.isArray(entry.passages) && entry.passages.every((p) => isObject2(p) && words5(p.passage) && optional(p.join) && optional(p.join_note)) && (entry.corrections === undefined || Array.isArray(entry.corrections) && entry.corrections.every((c) => isObject2(c) && words5(c.was) && typeof c.now === "string" && words5(c.by) && words5(c.basis))) && strings(entry.italic) && (entry.italic ?? []).every((word) => word !== "") && strings(entry.keep_hyphens) && optional(entry.checked);
 }
 function releases(corpus, views, works, exported) {
   const sourceExported = (id) => {
@@ -46157,7 +46737,7 @@ function reportView(corpus, include, exported) {
   } catch {
     return unavailable(`${report.spec.path} cannot be read as JSON.`);
   }
-  if (!isObject(spec) || !words5(spec.manuscript) || !Array.isArray(spec.quotations)) {
+  if (!isObject2(spec) || !words5(spec.manuscript) || !Array.isArray(spec.quotations)) {
     return unavailable(`${report.spec.path} needs "manuscript" (a file name) and "quotations" (a list).`);
   }
   if (!report.template?.bytes)
@@ -46172,7 +46752,7 @@ function reportView(corpus, include, exported) {
   return { ...read2(corpus, spec, template, include, exported), inputs };
 }
 function read2(corpus, spec, template, include, exported) {
-  const listing = spec.quotations.filter((q) => isObject(q) && words5(q.id));
+  const listing = spec.quotations.filter((q) => isObject2(q) && words5(q.id));
   const texts = new SourceTexts(corpus);
   const views = new SourceViews(corpus, { quotations: listing });
   const works = {};
@@ -46210,7 +46790,7 @@ function read2(corpus, spec, template, include, exported) {
     const broken = (state, why) => ({ ...base, shown: { changes: [], view: blank(state, why, cited) } });
     const secret = holdsPath(listed);
     const say = (why) => secret || isLocalPath(why) ? WITHHELD_PATH : why;
-    const named = listed.flatMap((q) => Array.isArray(q.passages) ? q.passages.filter(isObject) : []).map((p) => String(p.passage)).filter((passage) => corpus.byId.get(passage)?.data?.kind === "passage");
+    const named = listed.flatMap((q) => Array.isArray(q.passages) ? q.passages.filter(isObject2) : []).map((p) => String(p.passage)).filter((passage) => corpus.byId.get(passage)?.data?.kind === "passage");
     if (named.some((passage) => !exported("Passage", passage)) || cited !== undefined && !sourceExported(cited))
       return broken("not_exported", LEFT_OUT);
     if (listed.length > 1)
@@ -54796,7 +55376,7 @@ var ARRAS_CALLS = ["version", "viewer", "meta", "status", "schemaCatalog", "expo
 function refusal(status, code, message) {
   return { status, body: JSON.stringify({ error: { code, message } }) };
 }
-var isObject2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var isObject3 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 var BAD = refusal(400, "bad_request", "The request body is not what this call takes.");
 var WORDS_AROUND = 400;
 var MOST_ANSWER_BYTES = 8 * 1024 * 1024;
@@ -54870,7 +55450,7 @@ async function answersOf(data, mostBytes = MOST_ANSWER_BYTES) {
     };
   };
   const answer = async (route, body) => {
-    if (!isObject2(body))
+    if (!isObject3(body))
       return BAD;
     if (route === "boot") {
       const maps = { argument: (data.maps?.argument.nodes.length ?? 0) > 0, places: (data.maps?.places.assertions.length ?? 0) + (data.maps?.places.not_drawn.length ?? 0) > 0 };
@@ -54965,7 +55545,7 @@ async function answersOf(data, mostBytes = MOST_ANSWER_BYTES) {
     }
     if (route === "query") {
       const { module, query, variables } = body;
-      if (typeof module !== "string" || typeof query !== "string" || variables !== undefined && !isObject2(variables))
+      if (typeof module !== "string" || typeof query !== "string" || variables !== undefined && !isObject3(variables))
         return BAD;
       if (ARRAS_SEARCH_QUERY.test(query))
         return arrasSearch(module, query, variables ?? {});
@@ -54979,7 +55559,7 @@ async function answersOf(data, mostBytes = MOST_ANSWER_BYTES) {
         return BAD;
       if (call !== "export")
         return arras(() => client[call]());
-      if (!isObject2(body.request))
+      if (!isObject3(body.request))
         return BAD;
       return arras(() => client.export(body.request));
     }
@@ -55109,27 +55689,797 @@ var SECTIONING = new Set(["article", "aside", "main", "nav", "section"]);
 var SKIP = new Set(["script", "style", "noscript", "template", "head", "iframe", "object", "svg", "form", "button", "select"]);
 var CONTAINERS = new Set(["#root", "html", "body", "div", "section", "article", "main", "header", "footer", "aside", "nav", "figure", "ul", "ol", "dl"]);
 // packages/workspace/src/index.ts
-import { spawnSync } from "child_process";
+import { randomBytes } from "crypto";
+import { spawnSync as spawnSync2 } from "child_process";
 import {
   appendFileSync,
   closeSync as closeSync2,
   existsSync as existsSync2,
-  lstatSync as lstatSync3,
+  lstatSync as lstatSync4,
   mkdirSync as mkdirSync2,
   openSync as openSync2,
-  readdirSync as readdirSync2,
-  readFileSync as readFileSync4,
+  readdirSync as readdirSync3,
+  readFileSync as readFileSync5,
   readSync,
-  realpathSync as realpathSync3,
-  renameSync as renameSync2,
-  rmSync as rmSync2,
-  writeFileSync as writeFileSync2
+  realpathSync as realpathSync4,
+  renameSync as renameSync3,
+  rmSync as rmSync3,
+  writeFileSync as writeFileSync3
 } from "fs";
-import { dirname as dirname2, isAbsolute, join as join4, relative, resolve, sep as sep2 } from "path";
+import { dirname as dirname3, isAbsolute, join as join5, relative, resolve, sep as sep2 } from "path";
+
+// packages/workspace/src/catalog-git.ts
+import { spawnSync } from "child_process";
+function catalogGit(root, args, input) {
+  const result = spawnSync("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root, ...args], {
+    input,
+    maxBuffer: 256 * 1024 * 1024
+  });
+  return { status: result.status, stdout: Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.alloc(0) };
+}
+function readBlobs(root, shas) {
+  const unique = [...new Set(shas)];
+  const found = new Map;
+  if (unique.length === 0)
+    return found;
+  const result = catalogGit(root, ["cat-file", "--batch"], Buffer.from(unique.map((sha) => `${sha}
+`).join("")));
+  if (result.status !== 0)
+    return;
+  let offset = 0;
+  const bytes = result.stdout;
+  for (const sha of unique) {
+    const headerEnd = bytes.indexOf(10, offset);
+    if (headerEnd < 0)
+      return;
+    const header = bytes.subarray(offset, headerEnd).toString();
+    offset = headerEnd + 1;
+    if (header.endsWith(" missing"))
+      return;
+    const [object, type, length] = header.split(" ");
+    if (object !== sha || type !== "blob")
+      return;
+    const size = Number(length);
+    if (!Number.isInteger(size) || size < 0 || bytes[offset + size] !== 10)
+      return;
+    found.set(sha, bytes.subarray(offset, offset + size));
+    offset += size + 1;
+  }
+  return found;
+}
+function catalogEntries(root, commit) {
+  const listed = catalogGit(root, ["ls-tree", "-z", commit, "--", "-r", "catalog/"]);
+  if (listed.status !== 0)
+    return;
+  const files = new Map;
+  for (const entry of listed.stdout.toString().split("\x00")) {
+    const match = /^(?:100644|100755) blob ([0-9a-f]+)\t(.+)$/.exec(entry);
+    if (match && segmentHash(match[2]))
+      files.set(match[2], match[1]);
+  }
+  return files;
+}
+function gitIgnored(root, paths, includeTracked = true) {
+  if (paths.length === 0)
+    return [];
+  const listed = catalogGit(root, ["check-ignore", ...includeTracked ? ["--no-index"] : [], "-v", "-z", "--stdin"], `${paths.join("\x00")}\x00`);
+  if (listed.status === 1)
+    return [];
+  if (listed.status !== 0)
+    return;
+  const fields = listed.stdout.toString().split("\x00");
+  const ignored = [];
+  for (let i = 0;i + 3 < fields.length; i += 4) {
+    const [source, line, pattern, path] = fields.slice(i, i + 4);
+    if (!pattern.startsWith("!"))
+      ignored.push({ path, rule: `${source}:${line}: ${pattern}` });
+  }
+  return ignored;
+}
+
+class MigrationRefused extends Error {
+}
+function checkMigrationIgnores(root, additions) {
+  const ignored = gitIgnored(root, additions);
+  if (!ignored)
+    throw new MigrationRefused("Git could not check the files migration would add against its ignore rules.");
+  if (ignored.length)
+    throw new MigrationRefused(`Git ignores files migration would add. Change the rules before migrating:
+${ignored.map(({ path, rule }) => `${path} (${rule})`).join(`
+`)}`);
+}
+function checkMigrationSparseOutputs(root, additions) {
+  if (additions.length === 0)
+    return;
+  const sparse = catalogGit(root, ["config", "--bool", "--get", "core.sparseCheckout"]);
+  if (sparse.status === 1 || sparse.status === 0 && sparse.stdout.toString().trim() === "false")
+    return;
+  const advice = "Run git sparse-checkout disable to show them, then retry migration.";
+  const prefix = catalogGit(root, ["rev-parse", "--show-prefix"]);
+  const fromRoot = prefix.stdout.toString().replace(/\n$/, "");
+  const paths = additions.map((path) => fromRoot + path);
+  const checked = catalogGit(root, ["sparse-checkout", "check-rules", "-z"], `${paths.join("\x00")}\x00`);
+  if (sparse.status !== 0 || prefix.status !== 0 || checked.status !== 0) {
+    throw new MigrationRefused(`Git could not check the new files against the sparse checkout rules. ${advice}`);
+  }
+  const included = new Set(checked.stdout.toString().split("\x00"));
+  const hidden = additions.filter((path) => !included.has(fromRoot + path));
+  if (hidden.length)
+    throw new MigrationRefused(`The sparse checkout excludes files migration would add: ${hidden.map((path) => JSON.stringify(path)).join(", ")}. ${advice}`);
+}
+
+// packages/workspace/src/catalog-history.ts
+var FULL_OID = "(?:[0-9a-f]{40}|[0-9a-f]{64})";
+var NO_HISTORY = { loss: [], resurrected: [], reverted: new Map, rolledBack: new Set };
+function lineSet(bytes) {
+  const lines = new Set;
+  let start = 0;
+  for (let end = bytes.indexOf(10);end >= 0; end = bytes.indexOf(10, start)) {
+    if (end > start)
+      lines.add(sha256(bytes.subarray(start, end)));
+    start = end + 1;
+  }
+  if (start < bytes.length) {
+    const last = bytes.subarray(start);
+    try {
+      JSON.parse(last.toString("utf8"));
+      lines.add(sha256(last));
+    } catch {}
+  }
+  return lines;
+}
+function blobLines(root, shas) {
+  const blobs = readBlobs(root, shas);
+  return blobs && new Map([...blobs].map(([sha, bytes]) => [sha, lineSet(bytes)]));
+}
+function headLines(root, entries) {
+  const blobs = blobLines(root, [...entries.values()]);
+  if (!blobs)
+    return;
+  const lines = new Set;
+  for (const set of blobs.values())
+    for (const line of set)
+      lines.add(line);
+  return lines;
+}
+
+class HistoryTrees {
+  root;
+  bytes = new Map;
+  raw = new Map;
+  parsed = new Map;
+  constructor(root) {
+    this.root = root;
+  }
+  load(oids) {
+    const missing = oids.filter((oid) => !this.bytes.has(oid));
+    const read = readBlobs(this.root, missing);
+    if (!read)
+      return false;
+    for (const [oid, bytes] of read)
+      this.bytes.set(oid, bytes);
+    return true;
+  }
+  hashes(oids) {
+    if (!this.load(oids))
+      return;
+    const result = new Set;
+    for (const oid of oids) {
+      let lines = this.raw.get(oid);
+      if (!lines) {
+        lines = lineSet(this.bytes.get(oid));
+        this.raw.set(oid, lines);
+      }
+      for (const line of lines)
+        result.add(line);
+    }
+    return result;
+  }
+  records(entries) {
+    if (!this.load([...entries.values()]))
+      return;
+    const lines = [];
+    let valid = true;
+    for (const [path, oid] of entries) {
+      const key = `${path}:${oid}`;
+      let parsed = this.parsed.get(key);
+      if (!parsed) {
+        parsed = segmentLines(path, this.bytes.get(oid));
+        this.parsed.set(key, parsed);
+      }
+      if (parsed.problems.length > 0)
+        valid = false;
+      for (const line of parsed.lines)
+        lines.push(line);
+    }
+    return { valid, lines };
+  }
+}
+function parseTouches(text) {
+  const byCommit = new Map;
+  const order = [];
+  let current;
+  for (const line of text.split(`
+`)) {
+    if (line.startsWith("COMMIT ")) {
+      const commit = line.slice(7);
+      if (!commit)
+        continue;
+      const existing = byCommit.get(commit);
+      if (existing)
+        current = existing;
+      else {
+        current = { commit, removed: new Map, added: new Map };
+        byCommit.set(commit, current);
+        order.push(commit);
+      }
+      continue;
+    }
+    const match = /^:(\d+) (\d+) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\t(.+)$/.exec(line);
+    if (!match || !current || !segmentHash(match[6]))
+      continue;
+    if (match[5] !== "A")
+      current.removed.set(match[3], match[6]);
+    if (match[5] !== "D")
+      current.added.set(match[6], match[4]);
+  }
+  return order.map((commit) => byCommit.get(commit));
+}
+function parentsOf(root, commit) {
+  const listed = catalogGit(root, ["cat-file", "-p", commit]);
+  if (listed.status !== 0)
+    return;
+  const parents = [];
+  for (const line of listed.stdout.toString().split(`
+`)) {
+    if (line === "")
+      break;
+    if (line.startsWith("parent "))
+      parents.push(line.slice(7).trim());
+  }
+  return parents;
+}
+function commitBodies(root) {
+  const result = catalogGit(root, ["log", "--no-show-signature", "--format=%x1e%H%x1f%B", "HEAD"]);
+  if (result.status !== 0)
+    return;
+  const bodies = new Map;
+  for (const record of result.stdout.toString().split("\x1E")) {
+    const tab = record.indexOf("\x1F");
+    if (tab < 0)
+      continue;
+    const commit = record.slice(0, tab).replace(/^\n/, "").trim();
+    if (commit)
+      bodies.set(commit, record.slice(tab + 1));
+  }
+  return bodies;
+}
+function legacyRecords(root, commit) {
+  const listed = catalogGit(root, ["ls-tree", "-r", "-z", commit, "--", "records/"]);
+  if (listed.status !== 0)
+    return;
+  const files = new Map;
+  for (const entry of listed.stdout.toString().split("\x00")) {
+    const match = /^100(?:644|755) blob ([0-9a-f]+)\t([\s\S]+\.json)$/.exec(entry);
+    if (match)
+      files.set(match[2], match[1]);
+  }
+  return files;
+}
+function conversionRollback(root, base, converted, revert, added, trees, earlier) {
+  const none = new Set;
+  const old = legacyRecords(root, base);
+  if (!old?.size || legacyRecords(root, converted)?.size !== 0)
+    return none;
+  const restored = legacyRecords(root, revert);
+  if (restored?.size !== old.size || [...old].some(([path, oid]) => restored.get(path) !== oid))
+    return none;
+  const blobs = readBlobs(root, [...old.values()]);
+  const catalog = trees.records(added);
+  if (!blobs || !catalog?.valid)
+    return none;
+  const groups = versionsById(catalog.lines);
+  if ([...groups.values()].some((group) => linkProblem(group)))
+    return none;
+  const bodies = new Map;
+  for (const oid of old.values()) {
+    try {
+      const { value, forbidden } = parseJson(blobs.get(oid).toString("utf8"));
+      if (forbidden.length || !isObject2(value) || typeof value.id !== "string" || bodies.has(value.id))
+        return none;
+      bodies.set(value.id, canonical(value));
+    } catch {
+      return none;
+    }
+  }
+  const migrated = new Set;
+  for (const [id, body] of bodies) {
+    const group = groups.get(id) ?? [];
+    const previous = group.filter((line) => earlier.has(line.line));
+    const earlierDigests = new Set(previous.map((line) => line.digest));
+    const matches = group.filter((line) => canonical(line.body) === body);
+    const carry = new Set(matches.filter((line) => !earlier.has(line.line) && line.prev.every((prev) => earlierDigests.has(prev))).map((line) => line.line));
+    if (carry.size > 1 || carry.size === 0 && !matches.some((line) => earlier.has(line.line)))
+      continue;
+    for (const line of previous)
+      migrated.add(line.line);
+    for (const line of carry)
+      migrated.add(line);
+  }
+  return migrated;
+}
+function classifiedRevert(root, commit, body, trees, touches, earlier) {
+  const match = new RegExp(`^This reverts commit (${FULL_OID})(?:,\\s+reversing\\s+changes made to\\s+(${FULL_OID}))?\\.$`, "m").exec(body);
+  if (!match)
+    return "no";
+  const named = match[1];
+  const reverted = catalogGit(root, ["rev-parse", "--verify", `${named}^{commit}`]).stdout.toString().trim();
+  if (reverted !== named || catalogGit(root, ["merge-base", "--is-ancestor", reverted, commit]).status !== 0)
+    return "no";
+  const parents = parentsOf(root, reverted);
+  const base = match[2] ?? parents?.[0] ?? "";
+  if (!parents)
+    return "unverifiable";
+  if (match[2] && !parents.includes(base) || parents.length > 1 && !match[2])
+    return "no";
+  const added = touches.get(reverted)?.added;
+  if (!added?.size)
+    return { introduced: [], excused: [] };
+  const candidate = trees.hashes([...added.values()]);
+  const parentTree = base ? catalogEntries(root, base) : new Map;
+  if (!candidate || !parentTree)
+    return "unverifiable";
+  const before = trees.hashes([...parentTree.values()]);
+  if (!before)
+    return "unverifiable";
+  const introduced = [...candidate].filter((line) => !before.has(line));
+  const removals = touches.get(commit).removed;
+  if (introduced.length === 0 || removals.size === 0)
+    return { introduced, excused: [] };
+  const prior = parentsOf(root, commit);
+  if (!prior?.length)
+    return "unverifiable";
+  const firstParent = prior.length > 1 ? catalogEntries(root, prior[0]) : undefined;
+  if (prior.length > 1 && !firstParent)
+    return "unverifiable";
+  const removed = trees.hashes([...firstParent?.values() ?? removals.keys()]);
+  const resultTree = catalogEntries(root, commit);
+  if (!removed || !resultTree)
+    return "unverifiable";
+  const now = trees.hashes([...resultTree.values()]);
+  const records = trees.records(resultTree);
+  if (!now || !records)
+    return "unverifiable";
+  const valid = records.valid && [...versionsById(records.lines).values()].every((group) => !linkProblem(group));
+  const excused = valid ? introduced.filter((line) => removed.has(line) && !now.has(line)) : [];
+  if (base && parentTree.size === 0 && resultTree.size === 0 && introduced.length === excused.length) {
+    const rollback = conversionRollback(root, base, reverted, commit, added, trees, earlier);
+    if (rollback.size)
+      return { introduced: introduced.filter((line) => !rollback.has(line)), excused, rollback };
+  }
+  return { introduced, excused };
+}
+function addMembers(map, key, members) {
+  let set = map.get(key);
+  if (!set)
+    map.set(key, set = new Set);
+  for (const member of members)
+    set.add(member);
+}
+function unionMaps(into, from) {
+  for (const [key, members] of from)
+    addMembers(into, key, members);
+}
+function resurrectedAt(tree, reverted, trees) {
+  const records = trees.records(tree);
+  if (!records)
+    return;
+  return revertedHeads(records.lines, [...versionsById(records.lines).values()].filter((group) => !linkProblem(group)).flatMap(currentHeads), reverted);
+}
+function catalogTouches(root) {
+  const raw = catalogGit(root, [
+    "log",
+    "--no-show-signature",
+    "--full-history",
+    "-m",
+    "--no-renames",
+    "--relative",
+    "--format=COMMIT %H",
+    "--raw",
+    "--no-abbrev",
+    "HEAD",
+    "--",
+    "catalog"
+  ]);
+  if (raw.status !== 0)
+    return;
+  return new Map(parseTouches(raw.stdout.toString()).filter((touch) => touch.added.size || touch.removed.size).map((touch) => [touch.commit, touch]));
+}
+function catalogHistory(root, onDisk, tree) {
+  if (!tree)
+    return onDisk ? { unverifiable: true } : NO_HISTORY;
+  const touches = catalogTouches(root);
+  if (!touches)
+    return { unverifiable: true };
+  const shallow = catalogGit(root, ["rev-parse", "--is-shallow-repository"]).stdout.toString().trim() === "true";
+  if (shallow)
+    return onDisk || touches.size > 0 || tree.size > 0 ? { unverifiable: true } : NO_HISTORY;
+  if (touches.size === 0 && tree.size === 0)
+    return NO_HISTORY;
+  const rev = catalogGit(root, ["rev-list", "--reverse", "--topo-order", "--parents", "HEAD"]);
+  if (rev.status !== 0)
+    return { unverifiable: true };
+  const commits = rev.stdout.toString().trim().split(`
+`).map((line) => {
+    const [commit, ...parents] = line.split(" ");
+    return { commit, parents };
+  });
+  const headId = commits.at(-1).commit;
+  const blobs = blobLines(root, [...touches.values()].flatMap((touch) => [...touch.removed.keys()]));
+  if (!blobs)
+    return { unverifiable: true };
+  const bodies = commitBodies(root);
+  if (!bodies)
+    return { unverifiable: true };
+  const state = new Map;
+  const trees = new HistoryTrees(root);
+  const removedAt = new Map;
+  const children = new Map;
+  for (const { parents } of commits) {
+    for (const parent of parents)
+      children.set(parent, (children.get(parent) ?? 0) + 1);
+  }
+  for (const { commit, parents } of commits) {
+    const priorStates = parents.map((parent) => {
+      const prior = state.get(parent);
+      const left = children.get(parent) - 1;
+      if (left === 0)
+        state.delete(parent);
+      else
+        children.set(parent, left);
+      return prior;
+    });
+    const touch = touches.get(commit);
+    if (!touch && priorStates.length === 1) {
+      state.set(commit, priorStates[0]);
+      continue;
+    }
+    const demanded = new Set;
+    const excused = new Map;
+    const voided = new Map;
+    const reverted = new Map;
+    const rolledBack = new Set;
+    for (const prior of priorStates) {
+      for (const line of prior.demanded)
+        demanded.add(line);
+      unionMaps(excused, prior.excused);
+      unionMaps(voided, prior.voided);
+      unionMaps(reverted, prior.reverted);
+      for (const line of prior.rolledBack)
+        rolledBack.add(line);
+    }
+    if (touch) {
+      for (const [blob, path] of touch.removed) {
+        const lines = blobs.get(blob);
+        if (!lines)
+          return { unverifiable: true };
+        for (const line of lines) {
+          demanded.add(line);
+          if (!removedAt.has(line))
+            removedAt.set(line, { line, path, commit, blob });
+        }
+      }
+    }
+    if (excused.size > 0 && touch?.added.size) {
+      const added = blobLines(root, [...touch.added.values()]);
+      if (!added)
+        return { unverifiable: true };
+      for (const lines of added.values())
+        for (const line of lines) {
+          for (const revert of excused.get(line) ?? [])
+            addMembers(voided, line, [revert]);
+        }
+    }
+    const found = touch ? classifiedRevert(root, commit, bodies.get(commit) ?? "", trees, touches, rolledBack) : "no";
+    if (found === "unverifiable")
+      return { unverifiable: true };
+    if (found !== "no") {
+      for (const line of found.introduced)
+        addMembers(reverted, line, [commit]);
+      for (const line of found.excused)
+        addMembers(excused, line, [commit]);
+      for (const line of found.rollback ?? [])
+        rolledBack.add(line);
+    }
+    state.set(commit, { demanded, excused, voided, reverted, rolledBack });
+  }
+  const atHead = state.get(headId) ?? { demanded: new Set, excused: new Map, voided: new Map, reverted: new Map, rolledBack: new Set };
+  const present = headLines(root, tree);
+  if (!present)
+    return { unverifiable: true };
+  const stillExcused = (line) => {
+    const reverts = atHead.excused.get(line);
+    if (!reverts)
+      return false;
+    const gone = atHead.voided.get(line);
+    for (const revert of reverts)
+      if (!gone?.has(revert))
+        return true;
+    return false;
+  };
+  const loss = [...atHead.demanded].filter((line) => !present.has(line) && !stillExcused(line)).sort().map((line) => removedAt.get(line));
+  const lostBlobs = readBlobs(root, loss.map((entry) => entry.blob));
+  if (!lostBlobs)
+    return { unverifiable: true };
+  const lostByBlob = new Map;
+  for (const entry of loss) {
+    let ids = lostByBlob.get(entry.blob);
+    if (!ids) {
+      ids = new Map(segmentLines(entry.path, lostBlobs.get(entry.blob)).lines.map((line) => [line.line, line.id]));
+      lostByBlob.set(entry.blob, ids);
+    }
+    const id = ids.get(entry.line);
+    if (id !== undefined)
+      entry.id = id;
+  }
+  const resurrected = atHead.reverted.size > 0 ? resurrectedAt(tree, atHead.reverted, trees) : [];
+  if (!resurrected)
+    return { unverifiable: true };
+  return { loss, resurrected, reverted: atHead.reverted, rolledBack: atHead.rolledBack };
+}
+
+// packages/workspace/src/pending-catalog.ts
+import { lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "fs";
+import { dirname, join } from "path";
+var MIGRATION_RECEIPT = ".stemma/migration-receipt.json";
+var PENDING = ".stemma/pending-catalog.json";
+var HASH = /^[0-9a-f]{64}$/;
+var OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+function pendingOrigin(root) {
+  const ref = catalogGit(root, ["symbolic-ref", "-q", "HEAD"]);
+  const rev = catalogGit(root, ["rev-parse", "--verify", "-q", "HEAD"]);
+  if (ref.status !== 0 && rev.status !== 0)
+    return;
+  return { branch: ref.stdout.toString().trim(), head: rev.stdout.toString().trim() };
+}
+function validPending(value) {
+  if (!value || typeof value !== "object")
+    return false;
+  const save = value;
+  return typeof save.branch === "string" && typeof save.head === "string" && (save.head === "" || OID.test(save.head)) && (save.migration === undefined || typeof save.migration === "string" && HASH.test(save.migration)) && Array.isArray(save.add) && save.add.every((path) => typeof path === "string" && segmentHash(path));
+}
+function readPending(root) {
+  try {
+    const file = JSON.parse(readFileSync(join(root, PENDING), "utf8"));
+    if (typeof file.worktree === "string" && realpathSync.native(file.worktree) === realpathSync.native(root) && Array.isArray(file.saves)) {
+      return file.saves.filter((save) => validPending(save) && HASH.test(save.id));
+    }
+  } catch {}
+  return [];
+}
+function writePending(root, saves) {
+  const path = join(root, PENDING);
+  if (saves.length === 0) {
+    rmSync(path, { force: true });
+    return;
+  }
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify({ worktree: realpathSync.native(root), saves })}
+`);
+  renameSync(temporary, path);
+}
+function settleSaves(root, saves, tree) {
+  if (saves.length === 0)
+    return { active: [], inactive: [] };
+  const origin = pendingOrigin(root);
+  const commits = new Map;
+  if (origin?.head && saves.some((save) => save.branch === origin.branch && save.head !== origin.head)) {
+    const listed = catalogGit(root, ["rev-list", "--parents", origin.head]);
+    if (listed.status === 0)
+      for (const row of listed.stdout.toString().trim().split(`
+`)) {
+        const [id, ...parents] = row.split(" ");
+        commits.set(id, parents);
+      }
+  }
+  const active = [];
+  const inactive = [];
+  for (const save of saves) {
+    const sameBranch = origin && origin.branch === save.branch;
+    if (sameBranch && (save.head === "" || save.head === origin.head || commits.has(save.head)))
+      active.push(save);
+    else
+      inactive.push(save);
+  }
+  if (!origin?.head || !tree || active.length === 0)
+    return { active, inactive };
+  const wanted = new Set(active.flatMap((save) => save.add));
+  const matches = new Map;
+  const checkHistory = active.some((save) => save.head !== origin.head && save.add.some((path) => !tree.has(path)));
+  if (checkHistory) {
+    const history = catalogGit(root, [
+      "log",
+      "--no-show-signature",
+      "--full-history",
+      "-m",
+      "--no-renames",
+      "--raw",
+      "--no-abbrev",
+      "--format=COMMIT %H",
+      "--relative",
+      origin.head,
+      "--",
+      "catalog"
+    ]);
+    let commit = "";
+    if (history.status === 0)
+      for (const row of history.stdout.toString().split(`
+`)) {
+        if (row.startsWith("COMMIT "))
+          commit = row.slice(7);
+        const match = /^:\d+ \d+ [0-9a-f]+ ([0-9a-f]+) [AMT]\t(.+)$/.exec(row);
+        if (!match || !wanted.has(match[2]))
+          continue;
+        const [, blob, path] = match;
+        const found = matches.get(path) ?? [];
+        found.push({ commit, blob });
+        matches.set(path, found);
+      }
+  }
+  const blobs = readBlobs(root, [...wanted].flatMap((path) => [
+    ...tree.has(path) ? [tree.get(path)] : [],
+    ...(matches.get(path) ?? []).map((match) => match.blob)
+  ]));
+  const hashes = new Map(blobs && [...blobs].map(([id, bytes]) => [id, sha256(bytes)]));
+  const linear = [...commits.values()].every((parents) => parents.length <= 1);
+  const position = linear ? new Map([...commits.keys()].map((commit, i) => [commit, i])) : undefined;
+  function ancestors(head) {
+    const seen = new Set;
+    const queue = [head];
+    for (const id of queue) {
+      if (seen.has(id))
+        continue;
+      seen.add(id);
+      queue.push(...commits.get(id) ?? []);
+    }
+    return seen;
+  }
+  const pending = active.flatMap((save) => {
+    let beforeSave;
+    const alreadyReachable = (commit) => {
+      if (save.head === "")
+        return false;
+      if (position)
+        return position.get(commit) >= position.get(save.head);
+      return (beforeSave ??= ancestors(save.head)).has(commit);
+    };
+    const add = save.add.filter((path) => {
+      const expected = segmentHash(path);
+      if (hashes.get(tree.get(path) ?? "") === expected)
+        return false;
+      return !(matches.get(path) ?? []).some(({ commit, blob }) => commits.has(commit) && hashes.get(blob) === expected && !alreadyReachable(commit));
+    });
+    return add.length > 0 ? [{ ...save, add }] : [];
+  });
+  return { active: pending, inactive };
+}
+function migrationReceipt(root) {
+  try {
+    const receipt = JSON.parse(readFileSync(join(root, MIGRATION_RECEIPT), "utf8"));
+    if (HASH.test(receipt.digest) && Array.isArray(receipt.publish) && receipt.publish.every((file) => typeof file?.path === "string") && validPending({ ...receipt.origin, add: [] }))
+      return receipt;
+  } catch {}
+}
+function isMigrationSave(save, migration) {
+  if (save.migration)
+    return save.migration === migration.digest;
+  const added = new Set(migration.publish.filter((file) => segmentHash(file.path)).map((file) => file.path));
+  return save.head === migration.origin.head && save.branch === migration.origin.branch && save.add.length === added.size && save.add.every((path) => added.has(path));
+}
+function stashedSegments(root, saves) {
+  const wanted = new Set([...saves].flatMap((save) => save.add));
+  const stashes = catalogGit(root, ["reflog", "show", "--format=%H %P", "refs/stash"]);
+  const found = new Set;
+  if (stashes.status !== 0)
+    return found;
+  for (const row of stashes.stdout.toString().trim().split(`
+`)) {
+    const [stash, , , untracked] = row.split(" ");
+    for (const tree of [stash, untracked]) {
+      if (!tree || !OID.test(tree))
+        continue;
+      const entries = catalogEntries(root, tree);
+      const matches = [...entries ?? []].filter(([path]) => wanted.has(path) && !found.has(path));
+      const blobs = readBlobs(root, matches.map(([, oid]) => oid));
+      for (const [path, oid] of matches) {
+        const bytes = blobs?.get(oid);
+        if (bytes && sha256(bytes) === segmentHash(path))
+          found.add(path);
+      }
+      if (found.size === wanted.size)
+        return found;
+    }
+  }
+  return found;
+}
+function missingOnDisk(path) {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (error) {
+    return error.code === "ENOENT";
+  }
+}
+function noSegmentsOnDisk(root) {
+  const directory = join(root, "catalog");
+  if (missingOnDisk(directory))
+    return true;
+  try {
+    return lstatSync(directory).isDirectory() && !readdirSync(directory).some((name) => segmentHash(`catalog/${name}`));
+  } catch {
+    return false;
+  }
+}
+function indexedLegacyRecordsPresent(root) {
+  const listed = catalogGit(root, ["ls-files", "--cached", "-z", "--", "records/"]);
+  if (listed.status !== 0)
+    return false;
+  const paths = listed.stdout.toString().split("\x00").filter((path) => path.endsWith(".json"));
+  const directories = new Set(["."]);
+  function plainDirectory(path) {
+    if (directories.has(path))
+      return true;
+    if (!plainDirectory(dirname(path)) || !lstatSync(join(root, path)).isDirectory())
+      return false;
+    directories.add(path);
+    return true;
+  }
+  try {
+    return paths.length > 0 && paths.every((path) => plainDirectory(dirname(path)) && lstatSync(join(root, path)).isFile());
+  } catch {
+    return false;
+  }
+}
+function catalogCheckout(root, disk, pruneUndone = false, interrupted) {
+  const tree = catalogEntries(root, "HEAD");
+  const pending = readPending(root);
+  const { active } = settleSaves(root, pending, tree);
+  const undone = new Map;
+  if (tree?.size === 0 && disk.length === 0 && active.length > 0 && noSegmentsOnDisk(root) && indexedLegacyRecordsPresent(root)) {
+    const receipt = migrationReceipt(root);
+    const candidates = [interrupted, receipt].filter((value) => value !== undefined);
+    const originals = new Map(pending.map((save) => [save.id, save]));
+    for (const save of active) {
+      const original = originals.get(save.id);
+      const evidence = candidates.find((plan) => isMigrationSave(original, plan));
+      if (original.migration || evidence) {
+        undone.set(save.id, original);
+      }
+    }
+  }
+  if (undone.size > 0 && pruneUndone) {
+    const stashed = stashedSegments(root, undone.values());
+    const keep = pending.filter((save) => !undone.has(save.id) || save.add.some((path) => stashed.has(path)));
+    if (keep.length !== pending.length)
+      writePending(root, keep);
+  }
+  const saves = active.filter((save) => !undone.has(save.id));
+  const paths = tree && [...new Set([...tree.keys(), ...saves.flatMap((save) => save.add)])];
+  const expectation = paths?.length || disk.some((file) => segmentHash(file.path)) ? paths ? { paths } : { unverifiable: true } : undefined;
+  return { expectation, saves, tree, undone: [...undone.values()] };
+}
+function recordPendingSave(root, save) {
+  const id = sha256(JSON.stringify(save));
+  const saves = readPending(root);
+  if (!saves.some((entry) => entry.id === id))
+    saves.push({ ...save, id });
+  const { active, inactive } = settleSaves(root, saves, catalogEntries(root, "HEAD"));
+  writePending(root, [...inactive, ...active]);
+}
 
 // packages/workspace/src/assets.ts
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "fs";
-import { join, sep } from "path";
+import { closeSync, constants, fstatSync, lstatSync as lstatSync2, openSync, readFileSync as readFileSync2, realpathSync as realpathSync2 } from "fs";
+import { join as join2, sep } from "path";
 var MOST_ASSET_BYTES = 500 * 1024 * 1024;
 function readAsset(root, path, limit = MOST_ASSET_BYTES) {
   if (!isImagePath(path))
@@ -55138,8 +56488,8 @@ function readAsset(root, path, limit = MOST_ASSET_BYTES) {
   let at = root;
   try {
     for (const [i, step] of steps.entries()) {
-      at = join(at, step);
-      const found = lstatSync(at, { throwIfNoEntry: false });
+      at = join2(at, step);
+      const found = lstatSync2(at, { throwIfNoEntry: false });
       if (!found)
         return { problem: "missing" };
       if (found.isSymbolicLink())
@@ -55147,7 +56497,7 @@ function readAsset(root, path, limit = MOST_ASSET_BYTES) {
       if (i < steps.length - 1 ? !found.isDirectory() : !found.isFile())
         return { problem: "not_a_file" };
     }
-    if (!realpathSync(at).startsWith(`${realpathSync(root)}${sep}`))
+    if (!realpathSync2(at).startsWith(`${realpathSync2(root)}${sep}`))
       return { problem: "link" };
     const handle = openSync(at, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
@@ -55156,7 +56506,7 @@ function readAsset(root, path, limit = MOST_ASSET_BYTES) {
         return { problem: "not_a_file" };
       if (stat.size > limit)
         return { problem: "too_large" };
-      return { bytes: new Uint8Array(readFileSync(handle)) };
+      return { bytes: new Uint8Array(readFileSync2(handle)) };
     } finally {
       closeSync(handle);
     }
@@ -55166,8 +56516,8 @@ function readAsset(root, path, limit = MOST_ASSET_BYTES) {
 }
 
 // packages/workspace/src/documents.ts
-import { lstatSync as lstatSync2, readdirSync, readFileSync as readFileSync2 } from "fs";
-import { join as join2 } from "path";
+import { lstatSync as lstatSync3, readdirSync as readdirSync2, readFileSync as readFileSync3 } from "fs";
+import { join as join3 } from "path";
 var MOST_FILES = 50000;
 function filesUnder(root, start, dotted) {
   const out = [];
@@ -55176,7 +56526,7 @@ function filesUnder(root, start, dotted) {
       return;
     let names;
     try {
-      names = readdirSync(join2(root, ...parts));
+      names = readdirSync2(join3(root, ...parts));
     } catch {
       return;
     }
@@ -55186,7 +56536,7 @@ function filesUnder(root, start, dotted) {
       const path = [...parts, name];
       let stat;
       try {
-        stat = lstatSync2(join2(root, ...path));
+        stat = lstatSync3(join3(root, ...path));
       } catch {
         continue;
       }
@@ -55208,7 +56558,7 @@ function readDocuments(root, patterns) {
   const paths = [...new Set(roots.flatMap((r) => r.paths))].sort(compareCodePoints);
   const files = paths.map((path) => {
     try {
-      return { path, bytes: new Uint8Array(readFileSync2(join2(root, path))) };
+      return { path, bytes: new Uint8Array(readFileSync3(join3(root, path))) };
     } catch {
       return { path };
     }
@@ -55217,13 +56567,22 @@ function readDocuments(root, patterns) {
 }
 
 // packages/workspace/src/staged.ts
-import { existsSync, mkdirSync, readFileSync as readFileSync3, realpathSync as realpathSync2, renameSync, rmSync, writeFileSync } from "fs";
-import { dirname, join as join3 } from "path";
+import { existsSync, mkdirSync, readFileSync as readFileSync4, realpathSync as realpathSync3, renameSync as renameSync2, rmSync as rmSync2, writeFileSync as writeFileSync2 } from "fs";
+import { dirname as dirname2, join as join4 } from "path";
 var LOCK = ".stemma/write.lock";
 var JOURNAL = ".stemma/journal.json";
 var STAGING = ".stemma/staging";
 
 class ProjectBusy extends Error {
+}
+
+class StaleInput extends Error {
+}
+
+class CatalogSaveRefused extends Error {
+}
+
+class MigrationInterrupted extends StaleInput {
 }
 var running = (pid) => {
   try {
@@ -55234,9 +56593,9 @@ var running = (pid) => {
   }
 };
 var held2 = new Map;
-var keyOf2 = (root) => join3(realpathSync2(root), LOCK);
+var keyOf2 = (root) => join4(realpathSync3.native(root), LOCK);
 function createLock(path) {
-  const take = () => writeFileSync(path, `${process.pid}
+  const take = () => writeFileSync2(path, `${process.pid}
 `, { flag: "wx" });
   try {
     take();
@@ -55245,7 +56604,7 @@ function createLock(path) {
       throw error;
     let holder;
     try {
-      holder = Number(readFileSync3(path, "utf8").trim());
+      holder = Number(readFileSync4(path, "utf8").trim());
     } catch (gone) {
       if (gone.code !== "ENOENT")
         throw gone;
@@ -55254,7 +56613,7 @@ function createLock(path) {
     if (existsSync(path)) {
       if (!Number.isInteger(holder) || holder <= 0 || running(holder))
         throw new ProjectBusy(LOCK);
-      rmSync(path, { force: true });
+      rmSync2(path, { force: true });
     }
     try {
       take();
@@ -55267,7 +56626,7 @@ function createLock(path) {
 }
 function acquire(root) {
   const path = safeTarget(root, LOCK);
-  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(dirname2(path), { recursive: true });
   const key = keyOf2(root);
   const times = held2.get(key) ?? 0;
   if (times === 0)
@@ -55279,44 +56638,207 @@ function acquire(root) {
       held2.set(key, left);
     else {
       held2.delete(key);
-      rmSync(path, { force: true });
+      rmSync2(path, { force: true });
     }
   };
+}
+function pruneUndoneMigration(root) {
+  if (!existsSync(join4(root, PENDING)))
+    return;
+  if (listCatalogFiles(root).length === 0)
+    catalogCheckout(root, [], true);
 }
 function withWriteLock(root, work) {
   const release = acquire(root);
   try {
     finishInterrupted(root);
+    pruneUndoneMigration(root);
     return work();
   } finally {
     release();
   }
 }
-var writable = (path) => path === "stemma.json" || path === "rules.md" || /^(?:records\/[a-z-]+\/[0-9a-z-]+\.json|manuscript\/[0-9a-z-]+\.md|sources\/[a-z0-9][a-z0-9-]{0,79}\/(?:source\.md|(?:pages\/p|sections\/s)\d{4,}\.md))$/.test(path);
+function assertWriteLock(root, path) {
+  if (!held2.has(keyOf2(root)))
+    throw new Error(`${path} was about to be written without the project's write lock.`);
+}
+var writable = (path) => path === "stemma.json" || path === "rules.md" || path === ".gitattributes" || Boolean(segmentHash(path)) || /^(?:records\/[a-z-]+\/[0-9a-z-]+\.json|manuscript\/[0-9a-z-]+\.md|sources\/[a-z0-9][a-z0-9-]{0,79}\/(?:source\.md|text\.md|(?:pages\/p|sections\/s)\d{4,}\.md))$/.test(path);
+var HASH2 = /^[0-9a-f]{64}$/;
+var removable = (path) => /^records\/.+\.json$/.test(path) || PART_FILE.test(path);
+var migrationTarget = (path) => Boolean(segmentHash(path)) || path === ".gitattributes" || /^sources\/[a-z0-9][a-z0-9-]{0,79}\/(?:source|text)\.md$/.test(path);
+function validMigration(plan) {
+  return Boolean(plan.origin?.head && validPending({ ...plan.origin, add: [] }) && HASH2.test(plan.digest)) && Array.isArray(plan.publish) && plan.publish.length > 0 && plan.publish.every((file) => migrationTarget(file.path) && HASH2.test(file.after) && (file.before === undefined || HASH2.test(file.before))) && Array.isArray(plan.remove) && plan.remove.every((file) => removable(file.path) && HASH2.test(file.before));
+}
+function finishJournal(root) {
+  rmSync2(safeTarget(root, JOURNAL), { force: true });
+  rmSync2(join4(root, STAGING), { recursive: true, force: true });
+}
+function fileHash(root, path) {
+  const file = safeTarget(root, path);
+  return existsSync(file) ? sha256(readFileSync4(file)) : undefined;
+}
+function moveMigration(root, token, plan) {
+  const origin = pendingOrigin(root);
+  const staged = (path) => `${STAGING}/${token}/${path}`;
+  try {
+    if (origin?.head !== plan.origin.head || origin?.branch !== plan.origin.branch)
+      throw new StaleInput("Git checkout");
+    for (const { path, before, after } of plan.publish) {
+      const current = fileHash(root, path);
+      if (current !== after && (current !== before || fileHash(root, staged(path)) !== after))
+        throw new StaleInput(path);
+    }
+    for (const { path, before } of plan.remove) {
+      const current = fileHash(root, path);
+      if (current !== undefined && current !== before)
+        throw new StaleInput(path);
+    }
+  } catch (error) {
+    const reset = error instanceof StaleInput && listCatalogFiles(root).length === 0 && catalogCheckout(root, [], true, plan).undone.some((save) => isMigrationSave(save, plan));
+    finishJournal(root);
+    if (reset)
+      return;
+    if (error instanceof StaleInput || error instanceof UnsafePath)
+      throw new MigrationInterrupted(error.message);
+    throw error;
+  }
+  const additions = plan.publish.filter((file) => !file.before).map((file) => file.path);
+  checkMigrationIgnores(root, additions);
+  checkMigrationSparseOutputs(root, additions);
+  for (const { path, after } of plan.publish) {
+    if (fileHash(root, path) === after)
+      continue;
+    const target = safeTarget(root, path);
+    mkdirSync(dirname2(target), { recursive: true });
+    renameSync2(safeTarget(root, staged(path)), target);
+  }
+  for (const { path, after } of plan.publish) {
+    if (fileHash(root, path) !== after)
+      throw new StaleInput(path);
+  }
+  for (const { path, before } of plan.remove) {
+    const current = fileHash(root, path);
+    if (current === undefined)
+      continue;
+    if (current !== before)
+      throw new StaleInput(path);
+    rmSync2(safeTarget(root, path));
+  }
+  recordPendingSave(root, {
+    ...plan.origin,
+    migration: plan.digest,
+    add: plan.publish.filter((file) => segmentHash(file.path)).map((file) => file.path)
+  });
+  writeProjectFile(root, MIGRATION_RECEIPT, `${JSON.stringify(plan)}
+`);
+  finishJournal(root);
+}
 function move(root, journal) {
+  if (journal.migration)
+    return moveMigration(root, journal.token, journal.migration);
   for (const file of journal.files) {
     const staged = safeTarget(root, `${STAGING}/${journal.token}/${file}`);
     if (!existsSync(staged))
       continue;
     const target = safeTarget(root, file);
-    mkdirSync(dirname(target), { recursive: true });
-    renameSync(staged, target);
+    mkdirSync(dirname2(target), { recursive: true });
+    renameSync2(staged, target);
   }
-  rmSync(safeTarget(root, JOURNAL), { force: true });
-  rmSync(join3(root, STAGING), { recursive: true, force: true });
+  if (journal.pending)
+    recordPendingSave(root, journal.pending);
+  finishJournal(root);
 }
 function finishInterrupted(root) {
   const path = safeTarget(root, JOURNAL);
   if (!existsSync(path)) {
-    rmSync(join3(root, STAGING), { recursive: true, force: true });
+    rmSync2(join4(root, STAGING), { recursive: true, force: true });
     return;
   }
-  const journal = JSON.parse(readFileSync3(path, "utf8"));
-  if (!/^[0-9a-z]{8,40}$/.test(journal.token) || !Array.isArray(journal.files) || !journal.files.every(writable))
+  let journal;
+  try {
+    journal = JSON.parse(readFileSync4(path, "utf8"));
+  } catch {
+    throw new UnsafePath(JOURNAL);
+  }
+  if (!journal.token || !/^[0-9a-z]{8,40}$/.test(journal.token) || !Array.isArray(journal.files) || !journal.files.every(writable) || journal.migration !== undefined && (!validMigration(journal.migration) || journal.files.length !== 0 || journal.pending !== undefined) || journal.pending !== undefined && (!validPending(journal.pending) || journal.pending.add.some((file) => !journal.files.includes(file))))
     throw new UnsafePath(JOURNAL);
   move(root, journal);
 }
-var writeInterrupted = (root) => existsSync(join3(root, JOURNAL));
+var writeInterrupted = (root) => existsSync(join4(root, JOURNAL));
+var LEGACY_RECORD = /^records\/[a-z-]+\/[0-9a-z-]+\.json$/;
+var PART_FILE = /^sources\/([a-z0-9][a-z0-9-]{0,79})\/(?:pages\/p|sections\/s)\d{4,}\.md$/;
+function catalogSaveFiles(root, records, options) {
+  const catalog = listCatalogFiles(root);
+  const { expectation, tree } = catalogCheckout(root, catalog);
+  if (!expectation && catalog.length === 0) {
+    const history = catalogHistory(root, false, tree);
+    if ("unverifiable" in history || history.loss.length > 0) {
+      throw new CatalogSaveRefused("The expected catalog is missing or its history cannot be checked. Restore any lost segments from Git.");
+    }
+    return;
+  }
+  if (listFiles(root, "records").some((file) => /^records\/.*\.json$/.test(file.path))) {
+    throw new CatalogSaveRefused("Legacy record files are still beside the catalog.");
+  }
+  const expected = expectation && "paths" in expectation ? expectation.paths : undefined;
+  try {
+    return nextCatalogSave(catalog, records, expected, options);
+  } catch (error) {
+    throw new CatalogSaveRefused(error instanceof Error ? error.message : "The catalog could not be read.");
+  }
+}
+function writeStaged(root, files, replacing) {
+  assertWriteLock(root, files[0]?.path ?? JOURNAL);
+  const records = files.filter((file) => LEGACY_RECORD.test(file.path));
+  const segments = records.length > 0 ? catalogSaveFiles(root, records, { replacing }) : undefined;
+  if (segments)
+    files = [...files.filter((file) => !LEGACY_RECORD.test(file.path)), ...segments];
+  const add = files.filter((file) => segmentHash(file.path)).map((file) => file.path);
+  const origin = add.length > 0 ? pendingOrigin(root) : undefined;
+  if (add.length > 0) {
+    const attributes = safeTarget(root, ".gitattributes");
+    const before = existsSync(attributes) ? readFileSync4(attributes) : undefined;
+    const text = before?.toString() ?? "";
+    if (!text.split(/\r?\n/).includes("catalog/seg-*.jsonl text eol=lf")) {
+      files = [...files, { path: ".gitattributes", text: `${text}${text && !text.endsWith(`
+`) ? `
+` : ""}catalog/seg-*.jsonl text eol=lf
+` }];
+      if (before)
+        replacing = new Map(replacing).set(".gitattributes", before);
+    }
+  }
+  for (const file of files) {
+    const part = PART_FILE.exec(file.path);
+    if (part && existsSync(safeTarget(root, `sources/${part[1]}/text.md`))) {
+      throw new UnsafePath(`${file.path} is a part file, and this source is already stored as text.md.`);
+    }
+  }
+  const token = randomToken();
+  for (const { path, text } of files) {
+    if (!writable(path))
+      throw new UnsafePath(path);
+    const hash = segmentHash(path);
+    if (hash && sha256(text) !== hash)
+      throw new UnsafePath(path);
+    const target = safeTarget(root, path);
+    const before = replacing.get(path);
+    if (before === undefined) {
+      if (existsSync(target))
+        throw new UnsafePath(`${path} already exists`);
+    } else if (!existsSync(target) || !readFileSync4(target).equals(before))
+      throw new StaleInput(path);
+    writeProjectFile(root, `${STAGING}/${token}/${path}`, text);
+  }
+  const journal = {
+    token,
+    files: files.map((file) => file.path),
+    ...origin ? { pending: { ...origin, add } } : {}
+  };
+  writeProjectFile(root, JOURNAL, `${JSON.stringify(journal)}
+`);
+  move(root, journal);
+}
 // packages/workspace/src/fetch.ts
 var FETCH_LIMITS = { bytes: 200 * 1024 * 1024, milliseconds: 300000, redirects: 5 };
 // packages/workspace/src/inputs.ts
@@ -55327,11 +56849,11 @@ var CHUNK = 1 << 20;
 var ENTRY_BYTES = 4 * 1024 * 1024;
 // packages/workspace/src/index.ts
 function sourceFile(root, path) {
-  const full = join4(root, path);
+  const full = join5(root, path);
   try {
-    if (!lstatSync3(full).isFile())
+    if (!lstatSync4(full).isFile())
       return { path };
-    return { path, bytes: new Uint8Array(readFileSync4(full)) };
+    return { path, bytes: new Uint8Array(readFileSync5(full)) };
   } catch {
     return { path };
   }
@@ -55339,7 +56861,7 @@ function sourceFile(root, path) {
 function listFiles(root, directory) {
   let stat;
   try {
-    stat = lstatSync3(join4(root, directory));
+    stat = lstatSync4(join5(root, directory));
   } catch {
     return [];
   }
@@ -55347,20 +56869,30 @@ function listFiles(root, directory) {
     return [{ path: directory }];
   let names;
   try {
-    names = readdirSync2(join4(root, directory));
+    names = readdirSync3(join5(root, directory));
   } catch {
     return [{ path: directory }];
   }
   return names.filter((name) => !name.startsWith(".")).flatMap((name) => {
     const path = `${directory}/${name}`;
-    const entry = lstatSync3(join4(root, path));
+    const entry = lstatSync4(join5(root, path));
     return entry.isDirectory() ? listFiles(root, path) : [sourceFile(root, path)];
   });
+}
+function listCatalogFiles(root) {
+  const directory = join5(root, "catalog");
+  try {
+    if (!lstatSync4(directory).isDirectory())
+      return [];
+    return readdirSync3(directory).map((name) => `catalog/${name}`).filter(segmentHash).map((path) => sourceFile(root, path));
+  } catch {
+    return [];
+  }
 }
 function isBinary(path) {
   let handle;
   try {
-    if (!lstatSync3(path).isFile())
+    if (!lstatSync4(path).isFile())
       return false;
     handle = openSync2(path, "r");
     const head = Buffer.alloc(8000);
@@ -55378,7 +56910,7 @@ var UNTRACKED_DIRECTORIES = new Set(["build", "node_modules"]);
 function walk2(root, directory = "") {
   let entries;
   try {
-    entries = readdirSync2(join4(root, directory), { withFileTypes: true });
+    entries = readdirSync3(join5(root, directory), { withFileTypes: true });
   } catch {
     return [];
   }
@@ -55390,12 +56922,12 @@ function walk2(root, directory = "") {
   });
 }
 function repositoryFiles(root) {
-  const git = spawnSync("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  const git = spawnSync2("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
   return git.status === 0 ? [...new Set(git.stdout.split("\x00").filter(Boolean))] : walk2(root);
 }
 var kind = (path) => {
   try {
-    const stat = lstatSync3(path);
+    const stat = lstatSync4(path);
     return stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "other";
   } catch (error) {
     const code = error.code;
@@ -55404,8 +56936,8 @@ var kind = (path) => {
 };
 function readReport(root) {
   const path = "report/report.json";
-  const directory = kind(join4(root, "report"));
-  if (directory === "missing" || !existsSync2(join4(root, path)))
+  const directory = kind(join5(root, "report"));
+  if (directory === "missing" || !existsSync2(join5(root, path)))
     return;
   if (directory !== "directory")
     return { spec: { path }, problem: "report is not a plain directory, so nothing in it is read." };
@@ -55424,22 +56956,36 @@ function readReport(root) {
   if (name.includes("\\") || name.includes("\x00") || /^[A-Za-z]:/.test(name) || parts.some((p) => p === "" || p === "." || p === "..")) {
     return { spec, problem: "The template that report.json names is not a file path inside report/, so it is not read." };
   }
-  const inside = parts.slice(0, -1).every((_, i) => kind(join4(root, "report", ...parts.slice(0, i + 1))) === "directory");
+  const inside = parts.slice(0, -1).every((_, i) => kind(join5(root, "report", ...parts.slice(0, i + 1))) === "directory");
   const template = `report/${name}`;
   return { spec, template: inside ? sourceFile(root, template) : { path: template } };
 }
 function readProject(root) {
+  const catalog = listCatalogFiles(root);
+  const records = listFiles(root, "records");
+  const { expectation, saves, tree } = catalogCheckout(root, catalog);
+  const history = catalogHistory(root, catalog.length > 0, tree);
   const content = {
     settings: sourceFile(root, "stemma.json"),
-    records: listFiles(root, "records"),
+    records,
     sources: listFiles(root, "sources"),
+    ...expectation ? {
+      catalog,
+      ignoredCatalog: () => gitIgnored(root, [...new Set([
+        ...catalog.map((file) => file.path),
+        ..."paths" in expectation ? expectation.paths : []
+      ])]) ?? []
+    } : {},
+    ...expectation ? { catalogExpectation: expectation } : {},
+    ..."unverifiable" in history || history.loss.length > 0 || history.reverted.size > 0 || history.rolledBack.size > 0 ? { catalogHistory: history } : {},
+    ...saves.length > 0 ? { catalogSaves: saves } : {},
     manuscript: listFiles(root, "manuscript"),
     research: listFiles(root, "research"),
-    binaries: () => repositoryFiles(root).filter((path) => !/^(records|sources)\//.test(path) && isBinary(join4(root, path))).sort(),
+    binaries: () => repositoryFiles(root).filter((path) => !/^(records|sources)\//.test(path) && !segmentHash(path) && isBinary(join5(root, path))).sort(),
     asset: (path) => readAsset(root, path),
     documents: (patterns) => readDocuments(root, patterns)
   };
-  if (existsSync2(join4(root, "rules.md")))
+  if (existsSync2(join5(root, "rules.md")))
     content.rules = sourceFile(root, "rules.md");
   const report = readReport(root);
   if (report)
@@ -55457,13 +57003,13 @@ function safeTarget(root, path) {
   const full = resolve(root, path);
   if (!inside(root, full))
     throw new UnsafePath(path);
-  let parent = dirname2(full);
+  let parent = dirname3(full);
   while (!existsSync2(parent))
-    parent = dirname2(parent);
-  if (!inside(realpathSync3(root), realpathSync3(parent)))
+    parent = dirname3(parent);
+  if (!inside(realpathSync4.native(root), realpathSync4.native(parent)))
     throw new UnsafePath(path);
   try {
-    if (!lstatSync3(full).isFile())
+    if (!lstatSync4(full).isFile())
       throw new UnsafePath(path);
   } catch (error) {
     if (error instanceof UnsafePath)
@@ -55471,14 +57017,36 @@ function safeTarget(root, path) {
   }
   return full;
 }
-var ATTRIBUTES = ["stemma.json", "rules.md", "records/**", "manuscript/**", "sources/**", "research/**/*.md"].map((p) => `${p} text eol=lf`);
+var PROJECT_CONTENT_PATH = /^(?:(?:records|sources|manuscript)\/|(?:stemma\.json|rules\.md)$)/;
+function writeProjectFile(root, path, text) {
+  if (LEGACY_RECORD.test(path)) {
+    assertWriteLock(root, path);
+    const segments = catalogSaveFiles(root, [{ path, text }]);
+    if (segments)
+      return writeStaged(root, segments, new Map);
+  }
+  const full = safeTarget(root, path);
+  if (PROJECT_CONTENT_PATH.test(path) || segmentHash(path))
+    assertWriteLock(root, path);
+  mkdirSync2(dirname3(full), { recursive: true });
+  const temporary = `${full}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync3(temporary, text, { flag: "wx" });
+    renameSync3(temporary, full);
+  } finally {
+    rmSync3(temporary, { force: true });
+  }
+}
+var BASE32 = "0123456789abcdefghjkmnpqrstvwxyz";
+var randomToken = () => Array.from(randomBytes(20), (byte) => BASE32[byte % 32]).join("");
+var ATTRIBUTES = ["stemma.json", "rules.md", "records/**", "catalog/seg-*.jsonl", "manuscript/**", "sources/**", "research/**/*.md"].map((p) => `${p} text eol=lf`);
 var ORIGINAL_FORMATS = ["pdf", "doc", "docx", "odt", "rtf", "pages", "epub", "mobi", "ppt", "pptx", "key", "xls", "xlsx", "numbers", "zip"];
 var anyCase = (extension) => [...extension].map((c) => `[${c}${c.toUpperCase()}]`).join("");
 var IGNORED = [".stemma/", "build/", ...ORIGINAL_FORMATS.map((e) => `*.${anyCase(e)}`)];
 // .claude-plugin/plugin.json
 var plugin_default = {
   name: "stemma",
-  version: "0.0.29",
+  version: "0.0.30",
   description: "Create rigorous research reports and books. Research and write with Claude while Stemma keeps your sources in your project and scripts check your citations and quotations against them and explain what they find. Claude sets up what the plugin needs.",
   author: {
     name: "DocumentDrivenDX",

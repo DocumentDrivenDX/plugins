@@ -101286,9 +101286,6 @@ async function openPdf(bytes, assets, quiet = false, asHeld = false) {
   return { pdfjs, task };
 }
 
-// packages/records/src/documents.ts
-var compiled = new Map;
-
 // packages/records/src/json.ts
 import { createHash } from "crypto";
 function sha256(data) {
@@ -101378,6 +101375,8 @@ var FULLY_CHECKED_KINDS = new Set([
   "image",
   "review_comment"
 ]);
+// packages/records/src/documents.ts
+var compiled = new Map;
 
 // packages/records/src/sourcefile.ts
 var MAIN_ROLES = ["undetermined", "paragraph", "heading", "blockquote", "list-item", "preformatted", "table", "caption"];
