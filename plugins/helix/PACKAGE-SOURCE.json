@@ -2,6 +2,6 @@
   "builder": "scripts/build-plugin-package.sh",
   "builder_contract": 1,
   "package": "helix-plugin",
-  "source_commit": "eb3ba50909be9a019eaaa4e85c14ceb4981a28e9",
-  "version": "0.28.0"
+  "source_commit": "9f7dfccde0879627a8da773337c5acb0d32dfd63",
+  "version": "0.29.0"
 }
